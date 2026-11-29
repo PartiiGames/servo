@@ -42,6 +42,19 @@ pub(crate) struct BaseRefreshDriver {
     ticked_without_paint: Cell<bool>,
 }
 
+/// Partii (safari diag, off by default): `PARTII_TICK_TRACE=1` prints one stderr line per frame-chain
+/// step, `partii-tt <unix us> <step> [detail]`, to see which step waits for which refresh slot.
+pub(crate) fn partii_tick_trace(step: &str, detail: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("PARTII_TICK_TRACE").as_deref() == Ok("1")) {
+        return;
+    }
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
+    eprintln!("partii-tt {us} {step} {detail}");
+}
+
 /// Partii (safari diag, off by default): `PARTII_TICK_ON_TIMER=1` hands each refresh timer slot
 /// to the observers (the rAF tick to the constellation) when the timer fires, even when nothing
 /// is ready to paint. Without it a frame start reaches the observers only inside a paint
@@ -92,6 +105,7 @@ impl BaseRefreshDriver {
     }
 
     pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+        partii_tick_trace("paint", format_args!(""));
         // Partii (safari diag, PARTII_PAINT_ON_READY): paints come whenever a frame is ready; only
         // a paint in a slot whose timer fired (and has not ticked yet) ticks the observers.
         if paint_on_ready() {
@@ -233,6 +247,7 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
         }
 
         // Request new animation frames from all animating WebViews.
+        partii_tick_trace("tick_sent", format_args!("n={}", animating_webviews.len()));
         if let Err(error) =
             self.constellation_sender
                 .send(EmbedderToConstellationMessage::TickAnimation(
@@ -288,7 +303,18 @@ impl Default for TimerRefreshDriver {
                         Ok(TimerThreadMessage::Request(request)) => {
                             scheduler.schedule_timer(request);
                         },
-                        Err(RecvTimeoutError::Timeout) => scheduler.dispatch_completed_timers(),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if let Some(deadline) = scheduler.next_deadline() {
+                                partii_tick_trace(
+                                    "timer_fire",
+                                    format_args!(
+                                        "late_us={}",
+                                        Instant::now().saturating_duration_since(deadline).as_micros()
+                                    ),
+                                );
+                            }
+                            scheduler.dispatch_completed_timers()
+                        },
                         Ok(TimerThreadMessage::Quit) | Err(RecvTimeoutError::Disconnected) => {
                             return;
                         },

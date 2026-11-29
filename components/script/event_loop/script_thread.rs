@@ -175,6 +175,20 @@ fn with_optional_script_thread<R>(f: impl FnOnce(Option<&ScriptThread>) -> R) ->
     })
 }
 
+
+/// Partii (safari diag, off by default): `PARTII_TICK_TRACE=1` prints one stderr line per frame-chain
+/// step, `partii-tt <unix us> <step> [detail]`, to see which step waits for which refresh slot.
+pub(crate) fn partii_tick_trace(step: &str, detail: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("PARTII_TICK_TRACE").as_deref() == Ok("1")) {
+        return;
+    }
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
+    eprintln!("partii-tt {us} {step} {detail}");
+}
+
 impl ScriptThread {
     /// Partii: the user content manager a pipeline of this script thread was created with.
     pub(crate) fn user_content_manager_id_for(
@@ -1133,8 +1147,10 @@ impl ScriptThread {
 
         debug!("Scheduling ScriptThread animation frame.");
         let trigger_script_thread_animation = self.needs_rendering_update.clone();
+        partii_tick_trace("utr_arm", format_args!("delay_us={}", delay.as_micros()));
         let timer_id = self.schedule_timer(TimerEventRequest {
             callback: Box::new(move || {
+                partii_tick_trace("utr_timer", format_args!(""));
                 trigger_script_thread_animation.store(true, Ordering::Relaxed);
             }),
             duration: delay,
@@ -1159,6 +1175,7 @@ impl ScriptThread {
             .get()
             .is_none_or(|last| now.saturating_duration_since(last) >= frame_period() / 2);
         self.needs_rendering_update.store(false, Ordering::Relaxed);
+        partii_tick_trace("utr_run", format_args!("raf_due={animation_frame_due}"));
 
         if !self.can_continue_running_inner() {
             return false;
@@ -1199,6 +1216,7 @@ impl ScriptThread {
             }
 
             if document.waiting_on_canvas_image_updates() {
+                partii_tick_trace("utr_skip_canvas_wait", format_args!(""));
                 continue;
             }
 
@@ -1279,6 +1297,7 @@ impl ScriptThread {
                 if animation_frame_due {
                     if document.has_active_request_animation_frame_callbacks() {
                         self.last_animation_frame_callbacks_time.set(Some(now));
+                        partii_tick_trace("raf_run", format_args!(""));
                     }
                     document.run_the_animation_frame_callbacks(cx);
                 } else if document.has_active_request_animation_frame_callbacks() {
@@ -1345,6 +1364,7 @@ impl ScriptThread {
         }
 
         let should_generate_frame = !painters_generating_frames.is_empty();
+        partii_tick_trace("utr_done", format_args!("frame={should_generate_frame}"));
         if should_generate_frame {
             self.paint_api
                 .generate_frame(painters_generating_frames.into_iter().collect());
@@ -2118,6 +2138,7 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
+                partii_tick_trace("tick_recv", format_args!(""));
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
