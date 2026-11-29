@@ -59,6 +59,13 @@ fn frame_timer() -> bool {
     *ON.get_or_init(|| std::env::var("PARTII_FRAME_TIMER").as_deref() == Ok("1"))
 }
 
+/// The in-flight guard of `maybe_tick_without_paint`, on with `PARTII_FRAME_TIMER`;
+/// `PARTII_FRAME_TIMER_GUARD=0` turns it off (A/B against the unguarded tick).
+fn frame_timer_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_FRAME_TIMER_GUARD").as_deref() != Ok("0"))
+}
+
 /// The realtime policy for PaintTimerThread (see `frame_timer`). A refusal is logged and the thread
 /// keeps its normal policy.
 #[cfg(target_os = "macos")]
@@ -156,6 +163,14 @@ impl BaseRefreshDriver {
     /// repaint is pending (so no paint would carry the frame start), tick the observers now.
     pub(crate) fn maybe_tick_without_paint(&self, painter: &mut Painter, repaint_pending: bool) {
         if !frame_timer() || repaint_pending || self.observers.borrow().is_empty() {
+            return;
+        }
+        // Guard: while a frame is still in flight (sent to WebRender and not ready, held by the
+        // FrameDelayer, or deferred by the frames-in-flight limit), a new frame start would only
+        // queue behind it. A render-bound page (Linux llvmpipe, blur 1280x720: render 18-33 ms)
+        // then reached 60 fps on average but stalled 84-121 ms every round (hatlab 940dbcb1).
+        // The slot stays fired, so the paint of the in-flight frame ticks the observers.
+        if frame_timer_guard() && painter.has_pending_frames() {
             return;
         }
         if !self.slot_fired.swap(false, Ordering::Relaxed) {
