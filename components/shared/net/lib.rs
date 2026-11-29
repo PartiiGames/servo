@@ -1356,6 +1356,50 @@ pub fn ends_with_ignore_ascii_case(string: &str, suffix: &str) -> bool {
         string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
+/// Turns a system locale into a BCP 47 tag, or None when it has no language
+/// (POSIX "C"/"POSIX", empty, or malformed), so callers fall back to en-US.
+/// Partii: with LANG=C, navigator.language was "C" and Intl.Locale("C") threw
+/// (JetStream Kotlin-compose-wasm, any Compose game on a minimal Linux).
+fn sanitize_locale(raw: &str) -> Option<String> {
+    // Drop POSIX encoding and modifier parts ("en_US.UTF-8@euro"), use '-' separators.
+    let base = raw.split(['.', '@']).next().unwrap_or("").replace('_', "-");
+    let mut parts = base.split('-');
+    let lang = parts.next().unwrap_or("");
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = lang.to_ascii_lowercase();
+    for part in parts {
+        if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        out.push('-');
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::sanitize_locale;
+
+    #[test]
+    fn posix_and_malformed_locales_have_no_tag() {
+        for raw in ["C", "POSIX", "C.UTF-8", "", "en_", "1x", "english"] {
+            assert_eq!(sanitize_locale(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn real_locales_become_bcp47() {
+        assert_eq!(sanitize_locale("en-US").as_deref(), Some("en-US"));
+        assert_eq!(sanitize_locale("en_US.UTF-8").as_deref(), Some("en-US"));
+        assert_eq!(sanitize_locale("de_DE@euro").as_deref(), Some("de-DE"));
+        assert_eq!(sanitize_locale("zh-Hans-CN").as_deref(), Some("zh-Hans-CN"));
+        assert_eq!(sanitize_locale("FR").as_deref(), Some("fr"));
+    }
+}
+
 /// Returns the cached current system locale, or en-US by default.
 pub fn get_current_locale() -> &'static (String, HeaderValue) {
     static CURRENT_LOCALE: OnceLock<(String, HeaderValue)> = OnceLock::new();
@@ -1363,7 +1407,9 @@ pub fn get_current_locale() -> &'static (String, HeaderValue) {
     CURRENT_LOCALE.get_or_init(|| {
         let locale_override = servo_config::pref!(intl_locale_override);
         let locale = if locale_override.is_empty() {
-            sys_locale::get_locale().unwrap_or_else(|| "en-US".into())
+            sys_locale::get_locale()
+                .and_then(|l| sanitize_locale(&l))
+                .unwrap_or_else(|| "en-US".into())
         } else {
             locale_override
         };
