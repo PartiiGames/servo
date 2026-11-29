@@ -63,6 +63,7 @@ pub use accesskit;
 pub use embedder_traits::user_contents::UserScript;
 pub use embedder_traits::{submit_resource_reader, *};
 pub use image::RgbaImage;
+pub use crate::javascript_evaluator::JavaScriptSender;
 pub use keyboard_types::{
     Code, CompositionEvent, CompositionState, Key, KeyState, Location, Modifiers, NamedKey,
 };

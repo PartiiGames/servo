@@ -39,6 +39,7 @@ use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
 use crate::clipboard_delegate::{ClipboardDelegate, DefaultClipboardDelegate};
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
+use crate::javascript_evaluator::JavaScriptSender;
 use crate::responders::AutomaticResponder;
 use crate::servo::PendingHandledInputEvent;
 use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
@@ -736,6 +737,12 @@ impl WebView {
     /// Get the [`UserContentManager`] associated with this [`WebView`].
     pub fn user_content_manager(&self) -> Option<Rc<UserContentManager>> {
         self.inner().user_content_manager.clone()
+    }
+
+    /// Partii: a `Send + Clone` handle that evaluates scripts in this webview from any thread, results dropped
+    /// (see [`JavaScriptSender`]).
+    pub fn javascript_sender(&self) -> JavaScriptSender {
+        JavaScriptSender::new(self.id(), self.servo().constellation_proxy().clone())
     }
 
     /// Evaluate the specified string of JavaScript code. Once execution is complete or an error
