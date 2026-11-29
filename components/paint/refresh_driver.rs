@@ -34,6 +34,23 @@ pub(crate) struct BaseRefreshDriver {
     /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
     /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
     refresh_driver: Rc<dyn RefreshDriver>,
+    /// Partii (safari diag, PARTII_TICK_ON_TIMER=1): the timer of the current slot fired and
+    /// its frame start has not been handed to the observers yet.
+    slot_fired: Arc<AtomicBool>,
+    /// Partii (safari diag): this slot's observers already ran from the timer (no paint was
+    /// pending then), so the paint that follows in the same slot must not tick them again.
+    ticked_without_paint: Cell<bool>,
+}
+
+/// Partii (safari diag, off by default): `PARTII_TICK_ON_TIMER=1` hands each refresh timer slot
+/// to the observers (the rAF tick to the constellation) when the timer fires, even when nothing
+/// is ready to paint. Without it a frame start reaches the observers only inside a paint
+/// (`notify_will_paint`), so a slot whose new frame was not there yet sends no tick, and the
+/// page waits for its own fallback timer: ecs on the Mac headless player took 3-8 slots a frame
+/// (11-14 fps at 60 Hz, ~140 ms worst gap; jobs 2299-2305).
+fn tick_on_timer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_TICK_ON_TIMER").as_deref() == Ok("1"))
 }
 
 impl BaseRefreshDriver {
@@ -48,6 +65,8 @@ impl BaseRefreshDriver {
             event_loop_waker,
             observers: Default::default(),
             refresh_driver,
+            slot_fired: Arc::new(AtomicBool::new(false)),
+            ticked_without_paint: Cell::new(false),
         }
     }
 
@@ -62,6 +81,30 @@ impl BaseRefreshDriver {
     }
 
     pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+        // Partii (safari diag): this slot already ticked from the timer; the paint is that
+        // slot's frame, and the next tick waits for the next slot (armed then).
+        if tick_on_timer() && self.ticked_without_paint.replace(false) && !self.slot_fired.load(Ordering::Relaxed) {
+            return;
+        }
+        self.slot_fired.store(false, Ordering::Relaxed);
+        self.tick_observers(painter);
+    }
+
+    /// Partii (safari diag, PARTII_TICK_ON_TIMER=1): called on the main thread after each turn of
+    /// the painter's updates. When this slot's timer has fired, observers are waiting for it and no
+    /// repaint is pending (so no paint would carry the frame start), tick the observers now.
+    pub(crate) fn maybe_tick_without_paint(&self, painter: &mut Painter, repaint_pending: bool) {
+        if !tick_on_timer() || repaint_pending || self.observers.borrow().is_empty() {
+            return;
+        }
+        if !self.slot_fired.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        self.ticked_without_paint.set(true);
+        self.tick_observers(painter);
+    }
+
+    fn tick_observers(&self, painter: &mut Painter) {
         // Limit the borrow of `self.observers` to the minimum here.
         let still_has_observers = {
             let mut observers = self.observers.borrow_mut();
@@ -78,9 +121,11 @@ impl BaseRefreshDriver {
         self.waiting_for_frame.store(true, Ordering::Relaxed);
 
         let waiting_for_frame = self.waiting_for_frame.clone();
+        let slot_fired = self.slot_fired.clone();
         let event_loop_waker = self.event_loop_waker.clone_box();
         self.refresh_driver.observe_next_frame(Box::new(move || {
             waiting_for_frame.store(false, Ordering::Relaxed);
+            slot_fired.store(true, Ordering::Relaxed);
             event_loop_waker.wake();
         }));
     }
