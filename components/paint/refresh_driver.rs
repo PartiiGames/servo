@@ -77,6 +77,86 @@ fn paint_on_ready() -> bool {
     *ON.get_or_init(|| std::env::var("PARTII_PAINT_ON_READY").as_deref() == Ok("1"))
 }
 
+/// Partii (safari diag, off by default): `PARTII_PAINT_TIMER_RT=1` puts PaintTimerThread on the Mac
+/// time-constraint (realtime) policy, as CoreVideo's display link thread runs: period = one frame,
+/// about 1 ms of compute, so it can never starve the game. Under macq the player's threads sit at
+/// PRI 20 and their timed waits woke 50-130 ms late (ecs 11-14 fps at 60 Hz, macq 2331-2335);
+/// realtime threads get almost no timer leeway. Logs whether the policy was taken and the PRI after.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn paint_timer_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_PAINT_TIMER_RT").as_deref() == Ok("1"))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_paint_timer_realtime(period: Duration) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeConstraint {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    #[repr(C)]
+    struct ExtendedInfo {
+        user_time: u64,
+        system_time: u64,
+        cpu_usage: i32,
+        policy: i32,
+        run_state: i32,
+        flags: i32,
+        sleep_time: i32,
+        curpri: i32,
+        priority: i32,
+        maxpriority: i32,
+        name: [u8; 64],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_thread_self() -> u32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn thread_policy_set(thread: u32, flavor: i32, info: *mut i32, count: u32) -> i32;
+        fn thread_policy_get(thread: u32, flavor: i32, info: *mut i32, count: *mut u32, get_default: *mut i32) -> i32;
+        fn thread_info(thread: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
+    const THREAD_EXTENDED_INFO: i32 = 5;
+    // SAFETY: mach calls on this thread's own port with correctly sized, initialised structs.
+    unsafe {
+        let mut tb = Timebase::default();
+        mach_timebase_info(&mut tb);
+        let ticks = |d: Duration| -> u32 {
+            ((d.as_nanos() as u64).saturating_mul(tb.denom.max(1) as u64) / tb.numer.max(1) as u64).min(u32::MAX as u64) as u32
+        };
+        let thread = mach_thread_self();
+        let mut want = TimeConstraint {
+            period: ticks(period),
+            computation: ticks(Duration::from_micros(1000)),
+            constraint: ticks(Duration::from_micros(2000)),
+            preemptible: 1,
+        };
+        let rc = thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, &mut want as *mut _ as *mut i32, 4);
+        let mut got = TimeConstraint::default();
+        let mut count = 4u32;
+        let mut is_default = 0i32;
+        let get_rc = thread_policy_get(thread, THREAD_TIME_CONSTRAINT_POLICY, &mut got as *mut _ as *mut i32, &mut count, &mut is_default);
+        let mut info: ExtendedInfo = std::mem::zeroed();
+        let mut icount = (std::mem::size_of::<ExtendedInfo>() / 4) as u32;
+        let info_rc = thread_info(thread, THREAD_EXTENDED_INFO, &mut info as *mut _ as *mut i32, &mut icount);
+        eprintln!(
+            "partii-paint-rt set_rc={rc} get_rc={get_rc} default={is_default} period={} computation={} constraint={} info_rc={info_rc} policy={} curpri={} priority={} maxpri={}",
+            got.period, got.computation, got.constraint, info.policy, info.curpri, info.priority, info.maxpriority
+        );
+    }
+}
+
 impl BaseRefreshDriver {
     pub(crate) fn new(
         event_loop_waker: Box<dyn EventLoopWaker>,
@@ -292,6 +372,10 @@ impl Default for TimerRefreshDriver {
         let join_handle = thread::Builder::new()
             .name(String::from("PaintTimerThread"))
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                if paint_timer_rt() {
+                    set_paint_timer_realtime(frame_period());
+                }
                 let mut scheduler = TimerScheduler::default();
 
                 loop {

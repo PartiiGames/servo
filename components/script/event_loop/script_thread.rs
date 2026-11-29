@@ -1600,11 +1600,31 @@ impl ScriptThread {
         let fully_active = self.get_fully_active_document_ids();
         let mut event = match ready_event {
             Some(event) => event,
-            None => self.receivers.recv(
-                &self.task_queue,
-                &self.timer_scheduler.borrow(),
-                &fully_active,
-            ),
+            None => {
+                // Partii (safari diag, PARTII_TICK_TRACE=1): the select's deadline and how late it woke.
+                let deadline = self.timer_scheduler.borrow().next_deadline();
+                let start = Instant::now();
+                partii_tick_trace(
+                    "recv_wait",
+                    format_args!("in_us={}", deadline.map_or(-1, |d| d.saturating_duration_since(start).as_micros() as i64)),
+                );
+                let event = self.receivers.recv(
+                    &self.task_queue,
+                    &self.timer_scheduler.borrow(),
+                    &fully_active,
+                );
+                let now = Instant::now();
+                partii_tick_trace(
+                    "recv_wake",
+                    format_args!(
+                        "timer={} late_us={} slept_us={}",
+                        matches!(event, MixedMessage::TimerFired),
+                        deadline.map_or(-1, |d| now.saturating_duration_since(d).as_micros() as i64),
+                        now.saturating_duration_since(start).as_micros()
+                    ),
+                );
+                event
+            },
         };
         // Partii (frame-attr): the turn, from waking to the end of this function.
         let _turn = servo_base::frame_trace::span(servo_base::frame_trace::Phase::ScriptTurn);
