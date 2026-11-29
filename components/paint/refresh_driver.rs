@@ -53,6 +53,17 @@ fn tick_on_timer() -> bool {
     *ON.get_or_init(|| std::env::var("PARTII_TICK_ON_TIMER").as_deref() == Ok("1"))
 }
 
+/// Partii (safari diag, off by default): `PARTII_PAINT_ON_READY=1` paints a ready frame at once
+/// instead of holding it until the next refresh slot (`wait_to_paint`), and the slots only start
+/// frames (ticks), as headless browsers present on ready and tick on vsync. The observers tick
+/// once per fired slot, from the paint or, with nothing to paint, from `maybe_tick_without_paint`.
+/// With PARTII_TICK_ON_TIMER alone (jobs 2319): ticks reached the page every slot, but each frame
+/// waited for the next slot to paint, and frames behind it waited on the frames-in-flight limit.
+fn paint_on_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_PAINT_ON_READY").as_deref() == Ok("1"))
+}
+
 impl BaseRefreshDriver {
     pub(crate) fn new(
         event_loop_waker: Box<dyn EventLoopWaker>,
@@ -81,6 +92,15 @@ impl BaseRefreshDriver {
     }
 
     pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+        // Partii (safari diag, PARTII_PAINT_ON_READY): paints come whenever a frame is ready; only
+        // a paint in a slot whose timer fired (and has not ticked yet) ticks the observers.
+        if paint_on_ready() {
+            if self.slot_fired.swap(false, Ordering::Relaxed) {
+                self.ticked_without_paint.set(false);
+                self.tick_observers(painter);
+            }
+            return;
+        }
         // Partii (safari diag): this slot already ticked from the timer; the paint is that
         // slot's frame, and the next tick waits for the next slot (armed then).
         if tick_on_timer() && self.ticked_without_paint.replace(false) && !self.slot_fired.load(Ordering::Relaxed) {
@@ -94,7 +114,7 @@ impl BaseRefreshDriver {
     /// the painter's updates. When this slot's timer has fired, observers are waiting for it and no
     /// repaint is pending (so no paint would carry the frame start), tick the observers now.
     pub(crate) fn maybe_tick_without_paint(&self, painter: &mut Painter, repaint_pending: bool) {
-        if !tick_on_timer() || repaint_pending || self.observers.borrow().is_empty() {
+        if !(tick_on_timer() || paint_on_ready()) || repaint_pending || self.observers.borrow().is_empty() {
             return;
         }
         if !self.slot_fired.swap(false, Ordering::Relaxed) {
@@ -134,6 +154,9 @@ impl BaseRefreshDriver {
     /// repaint. This might be true if we are animating and we are still waiting for a new
     /// frame from the `RefreshDriver`.
     pub(crate) fn wait_to_paint(&self) -> bool {
+        if paint_on_ready() {
+            return false;
+        }
         !self.observers.borrow().is_empty() && self.waiting_for_frame.load(Ordering::Relaxed)
     }
 }
