@@ -34,6 +34,84 @@ pub(crate) struct BaseRefreshDriver {
     /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
     /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
     refresh_driver: Rc<dyn RefreshDriver>,
+    /// Partii (PARTII_FRAME_TIMER=1): the timer of the current slot fired and
+    /// its frame start has not been handed to the observers yet.
+    slot_fired: Arc<AtomicBool>,
+    /// Partii (PARTII_FRAME_TIMER): this slot's observers already ran from the timer (no paint was
+    /// pending then), so the paint that follows in the same slot must not tick them again.
+    ticked_without_paint: Cell<bool>,
+}
+
+/// Partii (off by default): `PARTII_FRAME_TIMER=1` makes the refresh timer the frame clock.
+/// 1. Each timer slot is handed to the observers (the rAF tick to the constellation) when the timer
+///    fires, even when nothing is ready to paint. Without it a frame start reaches the observers
+///    only inside a paint (`notify_will_paint`), so a slot whose frame was not there yet sent no
+///    tick and the page waited for its own fallback timer.
+/// 2. On macOS, PaintTimerThread runs on the time-constraint (realtime) policy, as CoreVideo's
+///    display link thread does: period one frame, 1 ms of compute, 2 ms constraint, preemptible,
+///    so it can never starve the game. Ordinary threads' timed waits can wake far past their
+///    deadline when macOS coalesces timers (the headless player under macq: 15 ms waits woke
+///    ~85 ms late); a realtime thread's do not.
+/// Mac M5, ecs headless (macq 2337-2338): 11-13 fps without, 59.5-59.8 fps with (frame p95 17 ms;
+/// WebKit proxy 60 fps, p95 18 ms). Neither half alone helped.
+fn frame_timer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_FRAME_TIMER").as_deref() == Ok("1"))
+}
+
+/// The realtime policy for PaintTimerThread (see `frame_timer`). A refusal is logged and the thread
+/// keeps its normal policy.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_paint_timer_realtime(period: Duration) {
+    #[repr(C)]
+    struct TimeConstraint {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_thread_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn mach_task_self() -> u32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn thread_policy_set(thread: u32, flavor: i32, info: *mut i32, count: u32) -> i32;
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
+    // SAFETY: mach calls on this thread's own port with a correctly sized, initialised struct; the
+    // port reference mach_thread_self adds is released after use.
+    unsafe {
+        let mut tb = Timebase::default();
+        mach_timebase_info(&mut tb);
+        let ticks = |d: Duration| -> u32 {
+            ((d.as_nanos() as u64).saturating_mul(tb.denom.max(1) as u64) / tb.numer.max(1) as u64)
+                .min(u32::MAX as u64) as u32
+        };
+        let thread = mach_thread_self();
+        let mut policy = TimeConstraint {
+            period: ticks(period),
+            computation: ticks(Duration::from_micros(1000)),
+            constraint: ticks(Duration::from_micros(2000)),
+            preemptible: 1,
+        };
+        let rc = thread_policy_set(
+            thread,
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy as *mut TimeConstraint as *mut i32,
+            4,
+        );
+        mach_port_deallocate(mach_task_self(), thread);
+        if rc != 0 {
+            log::warn!("PaintTimerThread: realtime policy refused (thread_policy_set {rc})");
+        }
+    }
 }
 
 impl BaseRefreshDriver {
@@ -48,6 +126,8 @@ impl BaseRefreshDriver {
             event_loop_waker,
             observers: Default::default(),
             refresh_driver,
+            slot_fired: Arc::new(AtomicBool::new(false)),
+            ticked_without_paint: Cell::new(false),
         }
     }
 
@@ -62,6 +142,30 @@ impl BaseRefreshDriver {
     }
 
     pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+        // Partii (PARTII_FRAME_TIMER): this slot already ticked from the timer; the paint is that
+        // slot's frame, and the next tick waits for the next slot (armed then).
+        if frame_timer() && self.ticked_without_paint.replace(false) && !self.slot_fired.load(Ordering::Relaxed) {
+            return;
+        }
+        self.slot_fired.store(false, Ordering::Relaxed);
+        self.tick_observers(painter);
+    }
+
+    /// Partii (PARTII_FRAME_TIMER=1): called on the main thread after each turn of
+    /// the painter's updates. When this slot's timer has fired, observers are waiting for it and no
+    /// repaint is pending (so no paint would carry the frame start), tick the observers now.
+    pub(crate) fn maybe_tick_without_paint(&self, painter: &mut Painter, repaint_pending: bool) {
+        if !frame_timer() || repaint_pending || self.observers.borrow().is_empty() {
+            return;
+        }
+        if !self.slot_fired.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        self.ticked_without_paint.set(true);
+        self.tick_observers(painter);
+    }
+
+    fn tick_observers(&self, painter: &mut Painter) {
         // Limit the borrow of `self.observers` to the minimum here.
         let still_has_observers = {
             let mut observers = self.observers.borrow_mut();
@@ -78,9 +182,11 @@ impl BaseRefreshDriver {
         self.waiting_for_frame.store(true, Ordering::Relaxed);
 
         let waiting_for_frame = self.waiting_for_frame.clone();
+        let slot_fired = self.slot_fired.clone();
         let event_loop_waker = self.event_loop_waker.clone_box();
         self.refresh_driver.observe_next_frame(Box::new(move || {
             waiting_for_frame.store(false, Ordering::Relaxed);
+            slot_fired.store(true, Ordering::Relaxed);
             event_loop_waker.wake();
         }));
     }
@@ -209,6 +315,10 @@ impl Default for TimerRefreshDriver {
         let join_handle = thread::Builder::new()
             .name(String::from("PaintTimerThread"))
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                if frame_timer() {
+                    set_paint_timer_realtime(frame_period());
+                }
                 let mut scheduler = TimerScheduler::default();
 
                 loop {
