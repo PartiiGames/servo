@@ -212,10 +212,21 @@ impl Default for TimerRefreshDriver {
                 let mut scheduler = TimerScheduler::default();
 
                 loop {
-                    let recv_result = match scheduler.next_deadline() {
+                    let deadline = scheduler.next_deadline();
+                    let recv_result = match deadline {
                         Some(deadline) => receiver.recv_deadline(deadline),
                         None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
+                    // Partii (safari diag, PARTII_FRAME_TRACE): how late the timer thread woke.
+                    if let (Err(RecvTimeoutError::Timeout), Some(deadline)) = (&recv_result, deadline) {
+                        if servo_base::frame_trace::enabled() {
+                            let late = Instant::now().saturating_duration_since(deadline);
+                            servo_base::frame_trace::mark(
+                                servo_base::frame_trace::Phase::TimerFire,
+                                (late.as_micros() / 100).min(65535) as u16,
+                            );
+                        }
+                    }
                     match recv_result {
                         Ok(TimerThreadMessage::Request(request)) => {
                             scheduler.schedule_timer(request);

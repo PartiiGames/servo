@@ -2118,6 +2118,8 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
+                // Partii (safari diag, PARTII_FRAME_TRACE): when the tick reached script.
+                servo_base::frame_trace::mark(servo_base::frame_trace::Phase::TickRecv, 0);
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {

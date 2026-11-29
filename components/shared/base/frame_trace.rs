@@ -35,6 +35,11 @@ pub enum Phase {
     Frame = 1,
     /// Mark: the paint thread presented a frame.
     Present = 2,
+    /// Mark (safari diag): the refresh driver's timer thread woke for a due timer (a frame start);
+    /// aux = how late it woke after the deadline, in units of 0.1 ms (capped at 65535).
+    TimerFire = 3,
+    /// Mark (safari diag): the script thread took a TickAllAnimations message off its queue.
+    TickRecv = 4,
     /// One turn of the script thread's event loop, after it woke (its own time: the engine's).
     ScriptTurn = 10,
     /// Inside a JS entry point (callbacks, script and module evaluation, promise jobs): the game's
