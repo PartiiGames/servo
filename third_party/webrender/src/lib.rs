@@ -73,7 +73,7 @@ extern crate malloc_size_of_derive;
 extern crate serde;
 #[macro_use]
 extern crate tracy_rs;
-#[macro_use]
+// derive_more is used by path only: #[macro_use] let its derives (PartialEq, Debug, Default, ...) shadow std's when another crate enables those features.
 extern crate derive_more;
 extern crate malloc_size_of;
 extern crate svg_fmt;

@@ -1484,7 +1484,7 @@ fn window_size_sanity_check(size: DeviceIntSize) {
 /// cbindgen:derive-ostream=false
 #[repr(C)]
 #[allow(missing_docs)]
-#[derive(AddAssign, Clone, Debug, Default)]
+#[derive(::derive_more::AddAssign, Clone, Debug, Default)]
 pub struct MemoryReport {
     //
     // CPU Memory.

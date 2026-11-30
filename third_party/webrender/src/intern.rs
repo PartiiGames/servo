@@ -426,7 +426,7 @@ macro_rules! declare_interning_memory_report {
     ( $( $name:ident: $ty:ident, )+ ) => {
         ///
         #[repr(C)]
-        #[derive(AddAssign, Clone, Debug, Default)]
+        #[derive(::derive_more::AddAssign, Clone, Debug, Default)]
         pub struct InternerSubReport {
             $(
                 ///
