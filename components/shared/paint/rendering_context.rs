@@ -303,7 +303,11 @@ pub fn new_surfman_connection() -> Result<Connection, Error> {
         ))
     ))]
     if !wayland_sys::client::is_lib_available() {
-        warn!("partii-surfman: libwayland-client not loadable; Wayland skipped (X11, else surfaceless)");
+        // stderr, not log: an embedder with no logger (partii-tauri-runtime, exported games) still says it once.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!("partii-surfman: libwayland-client not loadable; Wayland skipped (X11, else surfaceless)")
+        });
         use surfman::multi::connection::Connection as Multi;
         return match surfman::x11::connection::Connection::new() {
             Ok(x11) => Ok(Multi::Default(Multi::Alternate(x11))),
