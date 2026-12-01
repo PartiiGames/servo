@@ -284,6 +284,34 @@ pub struct SoftwareRenderingContext {
     swap_chain: SwapChain<Device>,
 }
 
+/// Partii: a surfman connection that doesn't abort the process without libwayland-client.
+///
+/// With `sm-x11`, surfman's default backend on Linux and the BSDs tries Wayland first, and its Wayland
+/// `Connection::new()` uses wayland-sys's dlopen handle unchecked, which panics ("Library
+/// libwayland-client.so could not be loaded.") on an X11-only or headless machine: every exported game
+/// exited 101 there before its first frame. Without the library, skip Wayland: X11 when a display
+/// connects, else Mesa surfaceless, the two backends surfman's own fallback would reach next.
+pub fn new_surfman_connection() -> Result<Connection, Error> {
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_env = "ohos"
+        ))
+    ))]
+    if !wayland_sys::client::is_lib_available() {
+        use surfman::multi::connection::Connection as Multi;
+        return match surfman::x11::connection::Connection::new() {
+            Ok(x11) => Ok(Multi::Default(Multi::Alternate(x11))),
+            Err(_) => surfman::mesa_surfaceless::connection::Connection::new().map(Multi::Alternate),
+        };
+    }
+    Connection::new()
+}
+
 impl SoftwareRenderingContext {
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
@@ -293,7 +321,7 @@ impl SoftwareRenderingContext {
             return Err(Error::Failed);
         }
 
-        let connection = Connection::new()?;
+        let connection = new_surfman_connection()?;
         let adapter = connection.create_software_adapter()?;
         let surfman_rendering_info = SurfmanRenderingContext::new(&connection, &adapter, None)?;
 
