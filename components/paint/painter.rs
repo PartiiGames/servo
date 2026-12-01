@@ -385,6 +385,12 @@ impl Painter {
             self.generate_frame(&mut transaction, RenderReasons::ANIMATED_PROPERTY);
             self.send_transaction(transaction);
         }
+
+        // Partii (PARTII_FRAME_TIMER=1): a timer slot with nothing to paint still starts a
+        // frame (see refresh_driver.rs `frame_timer`).
+        let refresh_driver = self.refresh_driver.clone();
+        let repaint_pending = !self.needs_repaint.get().is_empty();
+        refresh_driver.maybe_tick_without_paint(self, repaint_pending);
     }
 
     #[track_caller]
