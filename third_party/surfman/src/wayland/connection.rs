@@ -35,6 +35,12 @@ impl Connection {
     /// Connects to the default Wayland server.
     #[inline]
     pub fn new() -> Result<Connection, Error> {
+        // Partii: wayland-sys is built with `dlopen`, and its handle panics when libwayland-client
+        // can't be loaded (an X11-only or headless machine). That is a failed Wayland connection,
+        // so the multi backend falls back to X11 or surfaceless instead of aborting the process.
+        if !wayland_sys::client::is_lib_available() {
+            return Err(Error::ConnectionFailed);
+        }
         unsafe {
             let wayland_display = (wayland_client_handle().wl_display_connect)(ptr::null());
             Connection::from_wayland_display(wayland_display, true)

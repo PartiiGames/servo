@@ -12,7 +12,7 @@ use crate::gl;
 pub use crate::mesa_surfaceless::device::Adapter;
 use crate::surface::Framebuffer;
 use crate::{ContextAttributes, Gl, SurfaceInfo};
-use crate::{Error, GLApi, SurfaceAccess, SurfaceType};
+use crate::{Error, GLApi, SurfaceAccess, SurfaceType, WindowingApiError};
 use euclid::default::Size2D;
 use glow::Texture;
 use std::os::raw::c_void;
@@ -357,6 +357,10 @@ impl Device {
         wayland_surface: *mut wl_proxy,
         size: &Size2D<i32>,
     ) -> Result<Surface, Error> {
+        // Partii: libwayland-egl is a separate library; without it, fail the surface, don't panic.
+        if !wayland_sys::egl::is_lib_available() {
+            return Err(Error::SurfaceCreationFailed(WindowingApiError::Failed));
+        }
         let egl_window =
             (wayland_egl_handle().wl_egl_window_create)(wayland_surface, size.width, size.height);
         assert!(!egl_window.is_null());

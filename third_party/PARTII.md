@@ -71,3 +71,17 @@ Patches on top of webrender 0.70.0:
   Upstream only took plain lengths/percentages, so `repeat(auto-fill, minmax(min(100%, 260px), 1fr))` was an
   invalid template (zero explicit tracks, one implicit auto column): the launcher's store, home and Make grids.
   Px-only calc() simplifies to a length at computed-value time and was never affected.
+
+`surfman/` is crates.io `surfman 0.14.0` (the version Servo 0.7.0 locks; MIT/Apache-2.0/MPL-2.0), vendored the same
+way (the vendoring commit is the published crate unchanged). An embedder workspace (partii-runtime, its
+tauri-runtime) must patch it the same way.
+
+Patches on top of surfman 0.14.0:
+- A missing `libwayland-client.so` no longer panics. wayland-sys is built with `dlopen`, and its handle panics
+  when the library can't be loaded; surfman's Wayland `Connection::new()` used it unchecked, and on Linux with
+  `sm-x11` the default backend tries Wayland first (multi/connection.rs). So on an X11-only or headless machine
+  every `Connection::new()` (SoftwareRenderingContext included) aborted the process (exit 101, exported games
+  too). It now returns `Error::ConnectionFailed` when `wayland_sys::client::is_lib_available()` is false, and
+  the multi backend falls back to X11 / surfaceless (src/wayland/connection.rs). Creating a Wayland window
+  surface without `libwayland-egl.so` fails with `SurfaceCreationFailed` instead of panicking
+  (src/wayland/device.rs).
