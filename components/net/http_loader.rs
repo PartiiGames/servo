@@ -77,7 +77,7 @@ use tracing::Instrument;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    BoxedBody, CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -517,6 +517,105 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
 #[expect(clippy::too_many_arguments)]
 #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
+/// partii (stream sm-pgo, 12-03): at most this many requests in flight per host over plain `http:`, as browsers
+/// keep at most 6 HTTP/1.1 connections per host. Without it the hyper client opens one connection per request, and a
+/// page that starts hundreds of fetches at once (JetStream's preload: 200-360 connections open at once) overflows the
+/// server's listen queue (macOS caps it at kern.ipc.somaxconn, 128): the kernel refuses or resets connections and the
+/// fetches fail. `PARTII_HTTP1_HOST_LIMIT=<n>` changes the cap, 0 turns it off (for A/Bs).
+const DEFAULT_HTTP1_HOST_LIMIT: usize = 6;
+
+fn http1_host_limit() -> usize {
+    static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("PARTII_HTTP1_HOST_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_HTTP1_HOST_LIMIT)
+    });
+    *LIMIT
+}
+
+/// One semaphore per `host:port` reached over plain http (see [`DEFAULT_HTTP1_HOST_LIMIT`]).
+static HTTP1_HOST_SEMAPHORES: std::sync::LazyLock<
+    std::sync::Mutex<FxHashMap<String, StdArc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Waits for a free slot for `url`'s host and returns it; the slot is held until the response body has been read.
+/// `None` (no wait) for anything but plain `http:` (https may negotiate HTTP/2, which multiplexes one connection) or
+/// when the cap is off.
+async fn http1_host_permit(url: &ServoUrl) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let limit = http1_host_limit();
+    if limit == 0 || url.scheme() != "http" {
+        return None;
+    }
+    let key = format!("{}:{}", url.host_str()?, url.port_or_known_default()?);
+    let semaphore = HTTP1_HOST_SEMAPHORES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key)
+        .or_insert_with(|| StdArc::new(tokio::sync::Semaphore::new(limit)))
+        .clone();
+    semaphore.acquire_owned().await.ok()
+}
+
+/// partii (stream sm-pgo, 12-03): true when a request failed because its connection could not be opened or was
+/// reset or closed under it before a response: what browsers retry once for an idempotent request.
+fn is_retryable_connection_failure(error: &hyper_util::client::legacy::Error) -> bool {
+    if error.is_connect() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>() &&
+            matches!(
+                io_error.kind(),
+                std::io::ErrorKind::ConnectionReset |
+                    std::io::ErrorKind::ConnectionAborted |
+                    std::io::ErrorKind::BrokenPipe
+            )
+        {
+            return true;
+        }
+        if let Some(hyper_error) = error.downcast_ref::<hyper::Error>() &&
+            hyper_error.is_incomplete_message()
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+/// Sends `request`; if it has no body (`retry` is its method, URI and headers) and fails with
+/// [`is_retryable_connection_failure`], sends it once more, as browsers do for idempotent requests.
+async fn request_with_one_retry(
+    client: &ServoClient,
+    request: HyperRequest<BoxedBody>,
+    retry: Option<(Method, String, HeaderMap)>,
+) -> Result<HyperResponse<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+    let error = match client.request(request).await {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    let Some((method, uri, headers)) = retry.filter(|_| is_retryable_connection_failure(&error))
+    else {
+        return Err(error);
+    };
+    warn!("network error: {error:?}; sending the {method} {uri} once more");
+    let mut again = match HyperRequest::builder()
+        .method(method)
+        .uri(uri)
+        .body(
+            http_body_util::Empty::new()
+                .map_err(|_| unreachable!())
+                .boxed(),
+        ) {
+        Ok(again) => again,
+        Err(_) => return Err(error),
+    };
+    *again.headers_mut() = headers;
+    client.request(again).await
+}
+
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
     client: &ServoClient,
@@ -539,6 +638,9 @@ async fn obtain_response(
 
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
+    // partii: a GET or HEAD without a body can be sent again after a connection failure.
+    let retryable = body_sender.is_none() && (*method == Method::GET || *method == Method::HEAD);
+    let retry_uri = encoded_url.clone();
 
     let request = if let Some(chunk_requester) = body_sender {
         let (sink, stream) = if source_is_null {
@@ -623,6 +725,7 @@ async fn obtain_response(
         Err(error) => return Err(NetworkError::HttpError(error.to_string())),
     };
     *request.headers_mut() = headers.clone();
+    let retry = retryable.then(|| (method.clone(), retry_uri, headers.clone()));
 
     let connect_end = CrossProcessInstant::now();
     context
@@ -647,8 +750,7 @@ async fn obtain_response(
         .timing
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
+    let client_future = request_with_one_retry(client, request, retry)
         .and_then(move |res| {
             let send_end = CrossProcessInstant::now();
 
@@ -2163,6 +2265,9 @@ async fn http_network_fetch(
 
     // Step 6. Let newConnection be "yes" if forceNewConnection is true; otherwise "no".
 
+    // partii: the per-host slot for plain http (see `DEFAULT_HTTP1_HOST_LIMIT`), held until the body is read.
+    let mut host_permit = None;
+
     // Step 7. Switch on request’s mode:
     let (response_stream, msg) = match &request.mode {
         // Let connection be the result of obtaining a WebSocket connection, given request’s current URL.
@@ -2216,6 +2321,7 @@ async fn http_network_fetch(
         // Let connection be the result of obtaining a connection, given networkPartitionKey,
         // request’s current URL, includeCredentials, and newConnection.
         _ => {
+            host_permit = http1_host_permit(&url).await;
             let response_future = obtain_response(
                 &context.state.client,
                 &url,
@@ -2355,8 +2461,7 @@ async fn http_network_fetch(
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
 
-    spawn_task(
-        response_stream
+    let body_future = response_stream
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
@@ -2416,8 +2521,11 @@ async fn http_network_fetch(
                 *body = ResponseBody::Done(completed_body);
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
                 let _ = done_sender3.send(Data::Done);
-            }),
-    );
+            });
+    spawn_task(async move {
+        let _host_permit = host_permit;
+        body_future.await
+    });
 
     // TODO these substeps aren't possible yet
     // Substep 1
