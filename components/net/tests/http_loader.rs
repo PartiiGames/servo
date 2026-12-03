@@ -2266,3 +2266,50 @@ fn test_partii_get_is_retried_once_after_a_connection_reset() {
     assert!(response.actual_response().status.code().is_success());
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
+
+/// partii (stream sm-pgo, 12-03): with keep-alive connections (idle ones stay open in the pool) a host still never has
+/// more than 6 connections open at once (hatlab 5a904b51 saw 7 with only the request cap).
+#[test]
+fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let max_open = Arc::new(AtomicUsize::new(0));
+    let (open2, max_open2) = (open.clone(), max_open.clone());
+    let url = raw_http_server(move |_, mut stream| {
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        max_open2.fetch_max(now, Ordering::SeqCst);
+        // Serve requests on this connection until the client closes it.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        loop {
+            let mut probe = [0u8; 1];
+            match stream.peek(&mut probe) {
+                Ok(n) if n > 0 => {},
+                _ => break,
+            }
+            read_request_head(&mut stream);
+            std::thread::sleep(Duration::from_millis(10));
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .is_err()
+            {
+                break;
+            }
+        }
+        open2.fetch_sub(1, Ordering::SeqCst);
+    });
+    let fetches: Vec<_> = (0..48)
+        .map(|i| {
+            let url = url.join(&format!("k{i}")).unwrap();
+            std::thread::spawn(move || partii_get(&url))
+        })
+        .collect();
+    for fetch in fetches {
+        let response = fetch.join().unwrap();
+        assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+        assert!(response.actual_response().status.code().is_success());
+    }
+    let max_open = max_open.load(Ordering::SeqCst);
+    assert!(
+        (1..=6).contains(&max_open),
+        "{max_open} keep-alive connections open at once to one host (cap 6)"
+    );
+}
