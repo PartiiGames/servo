@@ -2162,3 +2162,107 @@ fn test_stale_while_revalidate_serves_cached_and_revalidates_in_background() {
 
     let _ = server.close();
 }
+
+/// partii (stream sm-pgo, 12-03): a raw HTTP/1.1 server on its own threads (not the shared async runtime), so the
+/// tests below see the client's real connection behaviour. `on_connection(n, stream)` runs per accepted connection.
+fn raw_http_server(
+    on_connection: impl Fn(usize, std::net::TcpStream) + Send + Sync + 'static,
+) -> ServoUrl {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let on_connection = Arc::new(on_connection);
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let Ok(stream) = stream else { continue };
+            let on_connection = on_connection.clone();
+            std::thread::spawn(move || on_connection(n, stream));
+        }
+    });
+    ServoUrl::parse(&format!("http://127.0.0.1:{port}/")).unwrap()
+}
+
+fn read_request_head(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        head.push(byte[0]);
+    }
+}
+
+fn answer_ok(stream: &mut std::net::TcpStream) {
+    let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+}
+
+fn partii_get(url: &ServoUrl) -> Response {
+    let url = UrlWithBlobClaim::new(url.clone(), None);
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .origin(url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    fetch(request, None)
+}
+
+/// partii (stream sm-pgo, 12-03): at most 6 requests in flight per host over plain http, as browsers. Every
+/// response closes its connection, so open connections = requests in flight; 24 fetches at once must never have
+/// more than 6 connections open, and all must succeed.
+#[test]
+fn test_partii_http1_requests_per_host_are_capped() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let max_open = Arc::new(AtomicUsize::new(0));
+    let (open2, max_open2) = (open.clone(), max_open.clone());
+    let url = raw_http_server(move |_, mut stream| {
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        max_open2.fetch_max(now, Ordering::SeqCst);
+        read_request_head(&mut stream);
+        std::thread::sleep(Duration::from_millis(50));
+        answer_ok(&mut stream);
+        open2.fetch_sub(1, Ordering::SeqCst);
+    });
+    let fetches: Vec<_> = (0..24)
+        .map(|i| {
+            // Distinct URLs, so no cache can merge them.
+            let url = url.join(&format!("r{i}")).unwrap();
+            std::thread::spawn(move || partii_get(&url))
+        })
+        .collect();
+    for fetch in fetches {
+        let response = fetch.join().unwrap();
+        assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+        assert!(response.actual_response().status.code().is_success());
+    }
+    let max_open = max_open.load(Ordering::SeqCst);
+    assert!(
+        (1..=6).contains(&max_open),
+        "{max_open} connections open at once to one host (cap 6)"
+    );
+}
+
+/// partii (stream sm-pgo, 12-03): a GET whose connection is reset before any response is sent once more on a new
+/// connection (browsers do the same), instead of failing the fetch.
+#[test]
+fn test_partii_get_is_retried_once_after_a_connection_reset() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections2 = connections.clone();
+    let url = raw_http_server(move |n, mut stream| {
+        connections2.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Close with the request unread: the kernel answers with a reset.
+            std::thread::sleep(Duration::from_millis(50));
+            drop(stream);
+            return;
+        }
+        read_request_head(&mut stream);
+        answer_ok(&mut stream);
+    });
+    let response = partii_get(&url);
+    assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}

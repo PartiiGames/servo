@@ -9739,6 +9739,7 @@ dependencies = [
  "stylo_traits",
  "surfman",
  "tracing",
+ "wayland-sys",
  "webrender_api",
 ]
 

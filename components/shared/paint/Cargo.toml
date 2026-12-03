@@ -47,5 +47,10 @@ surfman = { workspace = true, features = ["sm-x11"] }
 tracing = { workspace = true, optional = true }
 webrender_api = { workspace = true }
 
+# Partii: whether libwayland-client loads, before surfman's Wayland backend panics on it (rendering_context.rs,
+# new_surfman_connection); the same crate and features surfman itself uses, so nothing new is built.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "emscripten", target_env = "ohos"))))'.dependencies]
+wayland-sys = { version = "0.31", features = ["client", "dlopen"] }
+
 [lints]
 workspace = true
