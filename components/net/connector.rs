@@ -119,7 +119,47 @@ pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: Option<TlsHandshakeInfo>,
     /// partii: this connection's per-host slot (plain http only), freed when the connection is dropped.
-    host_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    host_slot: Option<HostSlot>,
+}
+
+/// partii: a connection's per-host slot. Fields drop in order, so `inner` (the socket) is closed before the slot is
+/// freed. Diagnostic: PARTII_HTTP1_SLOT_TRACE set prints each take and release to stderr (unix microseconds).
+struct HostSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    trace: Option<usize>,
+}
+
+static HTTP1_SLOT_TRACE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("PARTII_HTTP1_SLOT_TRACE").is_some());
+static HTTP1_SLOT_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn partii_unix_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0)
+}
+
+impl HostSlot {
+    fn taken(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        let trace = (*HTTP1_SLOT_TRACE)
+            .then(|| HTTP1_SLOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        if let Some(n) = trace {
+            eprintln!("PARTII-SLOT {} take #{n} (connected)", partii_unix_us());
+        }
+        Self {
+            _permit: permit,
+            trace,
+        }
+    }
+}
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        if let Some(n) = self.trace {
+            eprintln!("PARTII-SLOT {} release #{n} (socket closed)", partii_unix_us());
+        }
+    }
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -302,7 +342,7 @@ where
             };
             let stream = future.await.map_err(|error| -> BoxError { error })?;
             let mut stream = InstrumentedStream::from_maybe_https_stream(stream);
-            stream.host_slot = host_slot;
+            stream.host_slot = host_slot.map(HostSlot::taken);
             Ok(stream)
         })
     }

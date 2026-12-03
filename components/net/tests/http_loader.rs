@@ -2313,3 +2313,90 @@ fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
         "{max_open} keep-alive connections open at once to one host (cap 6)"
     );
 }
+
+fn partii_unix_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+}
+
+/// partii diagnostic (hatlab ac060615 saw 7 in the keep-alive test): the same load, printing a timeline of the
+/// server's accept / close-seen per socket (with the client's port) and each fetch's start / end, in unix
+/// microseconds. Each `fetch` here makes its own FetchContext and so its own HTTP client and pool. With
+/// PARTII_HTTP1_SLOT_TRACE=1 the connector also prints each slot's take and release on the same clock:
+///   PARTII_HTTP1_SLOT_TRACE=1 cargo test -p servo-net --test main -- --ignored diag_partii --nocapture
+#[test]
+#[ignore]
+fn diag_partii_keep_alive_connection_timeline() {
+    let events = Arc::new(Mutex::new(Vec::<(u128, String)>::new()));
+    let open = Arc::new(AtomicUsize::new(0));
+    let (events2, open2) = (events.clone(), open.clone());
+    let url = raw_http_server(move |n, mut stream| {
+        let peer = stream.peer_addr().map(|a| a.port()).unwrap_or(0);
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        events2
+            .lock()
+            .push((partii_unix_us(), format!("server accept sock {n} port {peer} (open {now})")));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut served = 0;
+        loop {
+            let mut probe = [0u8; 1];
+            match stream.peek(&mut probe) {
+                Ok(k) if k > 0 => {},
+                _ => break,
+            }
+            read_request_head(&mut stream);
+            std::thread::sleep(Duration::from_millis(10));
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .is_err()
+            {
+                break;
+            }
+            served += 1;
+        }
+        let left = open2.fetch_sub(1, Ordering::SeqCst) - 1;
+        events2.lock().push((
+            partii_unix_us(),
+            format!("server close-seen sock {n} port {peer} after {served} req (open {left})"),
+        ));
+    });
+    let fetches: Vec<_> = (0..48)
+        .map(|i| {
+            let url = url.join(&format!("d{i}")).unwrap();
+            let events = events.clone();
+            std::thread::spawn(move || {
+                events
+                    .lock()
+                    .push((partii_unix_us(), format!("client fetch {i} start")));
+                let response = partii_get(&url);
+                events.lock().push((
+                    partii_unix_us(),
+                    format!(
+                        "client fetch {i} end (its client dropped) ok={}",
+                        !response.is_network_error()
+                    ),
+                ));
+            })
+        })
+        .collect();
+    for fetch in fetches {
+        fetch.join().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut events = events.lock().clone();
+    events.sort();
+    let mut max_open = 0;
+    for (t, e) in &events {
+        if let Some(n) = e
+            .split("(open ")
+            .nth(1)
+            .and_then(|x| x.trim_end_matches(')').parse::<usize>().ok())
+        {
+            max_open = max_open.max(n);
+        }
+        println!("DIAG {t} {e}");
+    }
+    println!("DIAG max open at once (server view): {max_open}");
+}
