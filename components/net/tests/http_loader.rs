@@ -2209,6 +2209,22 @@ fn partii_get(url: &ServoUrl) -> Response {
     fetch(request, None)
 }
 
+/// As `partii_get`, but through `state` (one HTTP client and connection pool shared by every caller, as the
+/// runtime's single HttpState is) instead of a fresh one per fetch.
+fn partii_get_shared(url: &ServoUrl, state: &Arc<net::http_loader::HttpState>) -> Response {
+    let url = UrlWithBlobClaim::new(url.clone(), None);
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .origin(url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let mut context = new_fetch_context(None, None);
+    context.state = state.clone();
+    fetch_with_context(request, &mut context)
+}
+
 /// partii (stream sm-pgo, 12-03): at most 6 requests in flight per host over plain http, as browsers. Every
 /// response closes its connection, so open connections = requests in flight; 24 fetches at once must never have
 /// more than 6 connections open, and all must succeed.
@@ -2296,10 +2312,14 @@ fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
         }
         open2.fetch_sub(1, Ordering::SeqCst);
     });
+    // One shared client and pool for all 48 fetches, as in the runtime, so connections are pooled and reused
+    // (with a client per fetch every request opened and closed its own socket and keep-alive was never tested).
+    let state = new_fetch_context(None, None).state;
     let fetches: Vec<_> = (0..48)
         .map(|i| {
             let url = url.join(&format!("k{i}")).unwrap();
-            std::thread::spawn(move || partii_get(&url))
+            let state = state.clone();
+            std::thread::spawn(move || partii_get_shared(&url, &state))
         })
         .collect();
     for fetch in fetches {
@@ -2323,9 +2343,9 @@ fn partii_unix_us() -> u128 {
 
 /// partii diagnostic (hatlab ac060615 saw 7 in the keep-alive test): the same load, printing a timeline of the
 /// server's accept / close-seen per socket (with the client's port) and each fetch's start / end, in unix
-/// microseconds. Each `fetch` here makes its own FetchContext and so its own HTTP client and pool. With
-/// PARTII_HTTP1_SLOT_TRACE=1 the connector also prints each slot's take and release on the same clock:
-///   PARTII_HTTP1_SLOT_TRACE=1 cargo test -p servo-net --test main -- --ignored diag_partii --nocapture
+/// microseconds. Each `fetch` here makes its own FetchContext and so its own HTTP client and pool. (Fork commit
+/// 4119238af9 also had a connector slot trace, PARTII_HTTP1_SLOT_TRACE, used for the 12-03 timeline.)
+///   cargo test -p servo-net --test main -- --ignored diag_partii --nocapture
 #[test]
 #[ignore]
 fn diag_partii_keep_alive_connection_timeline() {
