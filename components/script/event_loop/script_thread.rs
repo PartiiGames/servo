@@ -297,6 +297,11 @@ pub struct ScriptThread {
     /// opportunity is then scheduled for when they are due, not after upstream's 20 ms
     /// fallback (which held bench at 50 fps when a renderer tick was the one that waited).
     animation_frame_deferred: Cell<bool>,
+    /// Partii (perf, 12-03, PARTII_RAF_GUARD=tick): renderer frame ticks received
+    /// (TickAllAnimations), the tick the rAF callbacks last ran for, and when the latest tick came.
+    animation_ticks: Cell<u64>,
+    animation_frame_tick: Cell<u64>,
+    last_animation_tick_time: Cell<Option<Instant>>,
     /// The deadline of the last idle period (requestIdleCallback): the next one starts after it.
     idle_period_end: Cell<Option<Instant>>,
     /// A wake-up timer is scheduled for this time, to start the next idle period.
@@ -981,6 +986,9 @@ impl ScriptThread {
                     last_render_opportunity_time: Default::default(),
                     last_animation_frame_callbacks_time: Default::default(),
                     animation_frame_deferred: Default::default(),
+                    animation_ticks: Default::default(),
+                    animation_frame_tick: Default::default(),
+                    last_animation_tick_time: Default::default(),
                     idle_period_end: Default::default(),
                     idle_wake_at: Default::default(),
                     window_proxies: Default::default(),
@@ -1126,6 +1134,36 @@ impl ScriptThread {
         }
     }
 
+    /// Partii: whether the rAF callbacks may run in this rendering update. Time guard
+    /// (PARTII_RAF_GUARD=<fraction>, default 0.5): at least that fraction of a frame since they
+    /// last ran. Tick guard (PARTII_RAF_GUARD=tick): while the renderer is ticking (a tick within
+    /// the last 1.5 frames), at most once per renderer tick and never held back by time, so tick
+    /// jitter cannot make a frame skip; with no recent tick (a page whose rAF builds no display
+    /// list paces itself), the time guard at 0.85 of a frame.
+    fn animation_frame_due(&self, now: Instant) -> bool {
+        let since_last = |min: Duration| {
+            self.last_animation_frame_callbacks_time
+                .get()
+                .is_none_or(|last| now.saturating_duration_since(last) >= min)
+        };
+        if !raf_tick_guard() {
+            return since_last(raf_min_gap());
+        }
+        if self.renderer_ticking(now) {
+            self.animation_ticks.get() != self.animation_frame_tick.get()
+        } else {
+            since_last(frame_period().mul_f64(0.85))
+        }
+    }
+
+    /// Partii: tick guard on and a renderer tick came within the last 1.5 frames.
+    fn renderer_ticking(&self, now: Instant) -> bool {
+        raf_tick_guard() &&
+            self.last_animation_tick_time
+                .get()
+                .is_some_and(|t| now.saturating_duration_since(t) <= frame_period().mul_f64(1.5))
+    }
+
     fn schedule_update_the_rendering_timer_if_necessary(&self, delay: Duration) {
         if self.scheduled_update_the_rendering.borrow().is_some() {
             return;
@@ -1154,10 +1192,7 @@ impl ScriptThread {
         let now = Instant::now();
         self.last_render_opportunity_time.set(Some(now));
         self.cancel_scheduled_update_the_rendering();
-        let animation_frame_due = self
-            .last_animation_frame_callbacks_time
-            .get()
-            .is_none_or(|last| now.saturating_duration_since(last) >= raf_min_gap());
+        let animation_frame_due = self.animation_frame_due(now);
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
         if !self.can_continue_running_inner() {
@@ -1279,9 +1314,14 @@ impl ScriptThread {
                 if animation_frame_due {
                     if document.has_active_request_animation_frame_callbacks() {
                         self.last_animation_frame_callbacks_time.set(Some(now));
+                        self.animation_frame_tick.set(self.animation_ticks.get());
                     }
                     document.run_the_animation_frame_callbacks(cx);
-                } else if document.has_active_request_animation_frame_callbacks() {
+                } else if document.has_active_request_animation_frame_callbacks() &&
+                    !self.renderer_ticking(now)
+                {
+                    // With the tick guard, callbacks that already ran for this tick wait for
+                    // the next tick, not for a timer.
                     self.animation_frame_deferred.set(true);
                 }
 
@@ -2118,6 +2158,8 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
+                self.animation_ticks.set(self.animation_ticks.get() + 1);
+                self.last_animation_tick_time.set(Some(Instant::now()));
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
@@ -5053,6 +5095,12 @@ fn frame_period() -> Duration {
 /// 16 ms median interval (macq 2684). Callbacks that are not due yet wait until one frame after
 /// they last ran (`animation_frame_deferred`), never earlier, so a slow frame is never followed
 /// by a pulled-in one.
+/// Partii: PARTII_RAF_GUARD=tick (see `ScriptThread::animation_frame_due`).
+fn raf_tick_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("tick"))
+}
+
 fn raf_min_gap() -> Duration {
     static FRAC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let frac = *FRAC.get_or_init(|| {
