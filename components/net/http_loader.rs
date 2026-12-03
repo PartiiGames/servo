@@ -515,15 +515,17 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
-/// partii (stream sm-pgo, 12-03): at most this many requests in flight per host over plain `http:`, as browsers
-/// keep at most 6 HTTP/1.1 connections per host. Without it the hyper client opens one connection per request, and a
-/// page that starts hundreds of fetches at once (JetStream's preload: 200-360 connections open at once) overflows the
-/// server's listen queue (macOS caps it at kern.ipc.somaxconn, 128): the kernel refuses or resets connections and the
-/// fetches fail. `PARTII_HTTP1_HOST_LIMIT=<n>` changes the cap, 0 turns it off (for A/Bs). Two layers use it: requests
-/// in flight (here) and open connections, idle pooled ones included (`connector.rs`, `http1_host_connection_slot`):
-/// a finished request frees its slot a moment before hyper returns its connection to the pool, so the request cap
-/// alone let a 7th connection open (hatlab 5a904b51).
-const DEFAULT_HTTP1_HOST_LIMIT: usize = 6;
+/// partii (stream sm-pgo, 12-03): at most this many requests in flight per host over plain `http:`. Without it the
+/// hyper client opens one connection per request, and a page that starts hundreds of fetches at once (JetStream's
+/// preload: 200-360 connections open at once) overflows the server's listen queue (macOS caps it at
+/// kern.ipc.somaxconn, 128): the kernel refuses or resets connections and the fetches fail. 32 (the browsers'
+/// per-proxy-server figure, a quarter of that backlog) is the second value tried: 6, the browsers' HTTP/1.1 per-host
+/// norm, slowed a module-heavy page's first frame after load (noir a622f2eb); 32 passed the same startup A/B (noir
+/// aef9fe5c) and the connection check (hatlab d2c74f6e). `PARTII_HTTP1_HOST_LIMIT=<n>` changes the cap, 0 turns it off
+/// (for A/Bs). Two layers use it: requests in flight (here) and open connections, idle pooled ones included
+/// (`connector.rs`, `http1_host_connection_slot`): a finished request frees its slot a moment before hyper returns its
+/// connection to the pool, so the request cap alone let one extra connection open (hatlab 5a904b51).
+pub const DEFAULT_HTTP1_HOST_LIMIT: usize = 32;
 
 pub(crate) fn http1_host_limit() -> usize {
     static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {

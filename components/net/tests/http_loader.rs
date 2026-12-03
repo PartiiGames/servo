@@ -31,7 +31,7 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::cookie::ServoCookie;
 use net::cookie_storage::CookieStorage;
 use net::fetch::methods::{self};
-use net::http_loader::{determine_requests_referrer, serialize_origin};
+use net::http_loader::{DEFAULT_HTTP1_HOST_LIMIT, determine_requests_referrer, serialize_origin};
 use net::resource_thread::AuthCacheEntry;
 use net::test::DECODER_BUFFER_SIZE;
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -2225,9 +2225,9 @@ fn partii_get_shared(url: &ServoUrl, state: &Arc<net::http_loader::HttpState>) -
     fetch_with_context(request, &mut context)
 }
 
-/// partii (stream sm-pgo, 12-03): at most 6 requests in flight per host over plain http, as browsers. Every
-/// response closes its connection, so open connections = requests in flight; 24 fetches at once must never have
-/// more than 6 connections open, and all must succeed.
+/// partii (stream sm-pgo, 12-03): at most `DEFAULT_HTTP1_HOST_LIMIT` requests in flight per host over plain http.
+/// Every response closes its connection, so open connections = requests in flight; 4x the cap in fetches at once must
+/// never have more than the cap open, and all must succeed.
 #[test]
 fn test_partii_http1_requests_per_host_are_capped() {
     let open = Arc::new(AtomicUsize::new(0));
@@ -2241,7 +2241,7 @@ fn test_partii_http1_requests_per_host_are_capped() {
         answer_ok(&mut stream);
         open2.fetch_sub(1, Ordering::SeqCst);
     });
-    let fetches: Vec<_> = (0..24)
+    let fetches: Vec<_> = (0..4 * DEFAULT_HTTP1_HOST_LIMIT)
         .map(|i| {
             // Distinct URLs, so no cache can merge them.
             let url = url.join(&format!("r{i}")).unwrap();
@@ -2255,8 +2255,8 @@ fn test_partii_http1_requests_per_host_are_capped() {
     }
     let max_open = max_open.load(Ordering::SeqCst);
     assert!(
-        (1..=6).contains(&max_open),
-        "{max_open} connections open at once to one host (cap 6)"
+        (1..=DEFAULT_HTTP1_HOST_LIMIT).contains(&max_open),
+        "{max_open} connections open at once to one host (cap {DEFAULT_HTTP1_HOST_LIMIT})"
     );
 }
 
@@ -2284,7 +2284,7 @@ fn test_partii_get_is_retried_once_after_a_connection_reset() {
 }
 
 /// partii (stream sm-pgo, 12-03): with keep-alive connections (idle ones stay open in the pool) a host still never has
-/// more than 6 connections open at once (hatlab 5a904b51 saw 7 with only the request cap).
+/// more than `DEFAULT_HTTP1_HOST_LIMIT` connections open at once (hatlab 5a904b51 saw cap + 1 with only the request cap).
 #[test]
 fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
     let open = Arc::new(AtomicUsize::new(0));
@@ -2312,10 +2312,10 @@ fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
         }
         open2.fetch_sub(1, Ordering::SeqCst);
     });
-    // One shared client and pool for all 48 fetches, as in the runtime, so connections are pooled and reused
+    // One shared client and pool for all the fetches (8x the cap), as in the runtime, so connections are pooled and reused
     // (with a client per fetch every request opened and closed its own socket and keep-alive was never tested).
     let state = new_fetch_context(None, None).state;
-    let fetches: Vec<_> = (0..48)
+    let fetches: Vec<_> = (0..8 * DEFAULT_HTTP1_HOST_LIMIT)
         .map(|i| {
             let url = url.join(&format!("k{i}")).unwrap();
             let state = state.clone();
@@ -2329,8 +2329,8 @@ fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
     }
     let max_open = max_open.load(Ordering::SeqCst);
     assert!(
-        (1..=6).contains(&max_open),
-        "{max_open} keep-alive connections open at once to one host (cap 6)"
+        (1..=DEFAULT_HTTP1_HOST_LIMIT).contains(&max_open),
+        "{max_open} keep-alive connections open at once to one host (cap {DEFAULT_HTTP1_HOST_LIMIT})"
     );
 }
 
