@@ -108,6 +108,17 @@ pub fn register_wasm_modules(tables: Vec<&'static WasmModuleTable>) -> bool {
 
 static WORKLET_PRELUDE: OnceLock<String> = OnceLock::new();
 
+/// Partii (perf, 2026-12-03, agreed with partii-tsc): `globalThis.partii`, a frozen object the game's
+/// Hot TS shims read to pick their export form. `partii.wasmArgBlock === true`: this runtime wants the
+/// narrow exports (at most 8 Wasm parameters, the rest through the thread's argument block), because
+/// SpiderMonkey's Ion inlines a JS -> Wasm call only up to 8 parameters (`MaxArgsForJitInlineCall`).
+/// The global property and the field are both read-only (non-writable, non-configurable). Every
+/// WorkerGlobalScope (dedicated, shared, service) evaluates it before its script; the embedder injects
+/// the same source into every page as its first user script (`partii_hot::PARTII_GLOBAL_JS`).
+pub const PARTII_GLOBAL_JS: &str = "(function(){if(Object.getOwnPropertyDescriptor(globalThis,'partii'))return;\
+    Object.defineProperty(globalThis,'partii',{value:Object.freeze({wasmArgBlock:true}),\
+    writable:false,enumerable:false,configurable:false});})();";
+
 /// Script the embedder runs in every AudioWorkletGlobalScope and WorkerGlobalScope (dedicated, shared)
 /// before their scripts (console mode: the `WebAssembly` stand-in over PartiiWasm). Call once, before any
 /// page runs; later calls are ignored.
