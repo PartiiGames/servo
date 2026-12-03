@@ -1157,7 +1157,7 @@ impl ScriptThread {
         let animation_frame_due = self
             .last_animation_frame_callbacks_time
             .get()
-            .is_none_or(|last| now.saturating_duration_since(last) >= frame_period() / 2);
+            .is_none_or(|last| now.saturating_duration_since(last) >= raf_min_gap());
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
         if !self.can_continue_running_inner() {
@@ -5044,4 +5044,23 @@ fn obtain_a_browsing_context(
 /// Partii: one display frame at `shell_refresh_rate_hz` (default 60).
 fn frame_period() -> Duration {
     Duration::from_nanos(1_000_000_000 / pref!(shell_refresh_rate_hz).clamp(1, 1000) as u64)
+}
+
+/// Partii (perf, 12-03): the shortest time between two runs of the animation frame callbacks, as a
+/// fraction of a frame: PARTII_RAF_GUARD (0..1, default 0.5, the half frame used so far). Two
+/// sources start rendering updates (the renderer's frame ticks and this thread's own timer), and
+/// with half a frame rAF could still run twice in one frame: the Mac window ran 62-77 fps with a
+/// 16 ms median interval (macq 2684). Callbacks that are not due yet wait until one frame after
+/// they last ran (`animation_frame_deferred`), never earlier, so a slow frame is never followed
+/// by a pulled-in one.
+fn raf_min_gap() -> Duration {
+    static FRAC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let frac = *FRAC.get_or_init(|| {
+        std::env::var("PARTII_RAF_GUARD")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| (0.0..=1.0).contains(f))
+            .unwrap_or(0.5)
+    });
+    frame_period().mul_f64(frac)
 }
