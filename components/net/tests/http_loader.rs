@@ -31,7 +31,7 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::cookie::ServoCookie;
 use net::cookie_storage::CookieStorage;
 use net::fetch::methods::{self};
-use net::http_loader::{determine_requests_referrer, serialize_origin};
+use net::http_loader::{DEFAULT_HTTP1_HOST_LIMIT, determine_requests_referrer, serialize_origin};
 use net::resource_thread::AuthCacheEntry;
 use net::test::DECODER_BUFFER_SIZE;
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -2161,4 +2161,262 @@ fn test_stale_while_revalidate_serves_cached_and_revalidates_in_background() {
     );
 
     let _ = server.close();
+}
+
+/// partii (stream sm-pgo, 12-03): a raw HTTP/1.1 server on its own threads (not the shared async runtime), so the
+/// tests below see the client's real connection behaviour. `on_connection(n, stream)` runs per accepted connection.
+fn raw_http_server(
+    on_connection: impl Fn(usize, std::net::TcpStream) + Send + Sync + 'static,
+) -> ServoUrl {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let on_connection = Arc::new(on_connection);
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let Ok(stream) = stream else { continue };
+            let on_connection = on_connection.clone();
+            std::thread::spawn(move || on_connection(n, stream));
+        }
+    });
+    ServoUrl::parse(&format!("http://127.0.0.1:{port}/")).unwrap()
+}
+
+fn read_request_head(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        head.push(byte[0]);
+    }
+}
+
+fn answer_ok(stream: &mut std::net::TcpStream) {
+    let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+}
+
+fn partii_get(url: &ServoUrl) -> Response {
+    let url = UrlWithBlobClaim::new(url.clone(), None);
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .origin(url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    fetch(request, None)
+}
+
+/// As `partii_get`, but through `state` (one HTTP client and connection pool shared by every caller, as the
+/// runtime's single HttpState is) instead of a fresh one per fetch.
+fn partii_get_shared(url: &ServoUrl, state: &Arc<net::http_loader::HttpState>) -> Response {
+    let url = UrlWithBlobClaim::new(url.clone(), None);
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .origin(url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let mut context = new_fetch_context(None, None);
+    context.state = state.clone();
+    fetch_with_context(request, &mut context)
+}
+
+/// partii (stream sm-pgo, 12-03): at most `DEFAULT_HTTP1_HOST_LIMIT` requests in flight per host over plain http.
+/// Every response closes its connection, so open connections = requests in flight; 4x the cap in fetches at once must
+/// never have more than the cap open, and all must succeed.
+#[test]
+fn test_partii_http1_requests_per_host_are_capped() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let max_open = Arc::new(AtomicUsize::new(0));
+    let (open2, max_open2) = (open.clone(), max_open.clone());
+    let url = raw_http_server(move |_, mut stream| {
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        max_open2.fetch_max(now, Ordering::SeqCst);
+        read_request_head(&mut stream);
+        std::thread::sleep(Duration::from_millis(50));
+        answer_ok(&mut stream);
+        open2.fetch_sub(1, Ordering::SeqCst);
+    });
+    let fetches: Vec<_> = (0..4 * DEFAULT_HTTP1_HOST_LIMIT)
+        .map(|i| {
+            // Distinct URLs, so no cache can merge them.
+            let url = url.join(&format!("r{i}")).unwrap();
+            std::thread::spawn(move || partii_get(&url))
+        })
+        .collect();
+    for fetch in fetches {
+        let response = fetch.join().unwrap();
+        assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+        assert!(response.actual_response().status.code().is_success());
+    }
+    let max_open = max_open.load(Ordering::SeqCst);
+    assert!(
+        (1..=DEFAULT_HTTP1_HOST_LIMIT).contains(&max_open),
+        "{max_open} connections open at once to one host (cap {DEFAULT_HTTP1_HOST_LIMIT})"
+    );
+}
+
+/// partii (stream sm-pgo, 12-03): a GET whose connection is reset before any response is sent once more on a new
+/// connection (browsers do the same), instead of failing the fetch.
+#[test]
+fn test_partii_get_is_retried_once_after_a_connection_reset() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections2 = connections.clone();
+    let url = raw_http_server(move |n, mut stream| {
+        connections2.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Close with the request unread: the kernel answers with a reset.
+            std::thread::sleep(Duration::from_millis(50));
+            drop(stream);
+            return;
+        }
+        read_request_head(&mut stream);
+        answer_ok(&mut stream);
+    });
+    let response = partii_get(&url);
+    assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}
+
+/// partii (stream sm-pgo, 12-03): with keep-alive connections (idle ones stay open in the pool) a host still never has
+/// more than `DEFAULT_HTTP1_HOST_LIMIT` connections open at once (hatlab 5a904b51 saw cap + 1 with only the request cap).
+#[test]
+fn test_partii_http1_keep_alive_connections_per_host_are_capped() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let max_open = Arc::new(AtomicUsize::new(0));
+    let (open2, max_open2) = (open.clone(), max_open.clone());
+    let url = raw_http_server(move |_, mut stream| {
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        max_open2.fetch_max(now, Ordering::SeqCst);
+        // Serve requests on this connection until the client closes it.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        loop {
+            let mut probe = [0u8; 1];
+            match stream.peek(&mut probe) {
+                Ok(n) if n > 0 => {},
+                _ => break,
+            }
+            read_request_head(&mut stream);
+            std::thread::sleep(Duration::from_millis(10));
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .is_err()
+            {
+                break;
+            }
+        }
+        open2.fetch_sub(1, Ordering::SeqCst);
+    });
+    // One shared client and pool for all the fetches (8x the cap), as in the runtime, so connections are pooled and reused
+    // (with a client per fetch every request opened and closed its own socket and keep-alive was never tested).
+    let state = new_fetch_context(None, None).state;
+    let fetches: Vec<_> = (0..8 * DEFAULT_HTTP1_HOST_LIMIT)
+        .map(|i| {
+            let url = url.join(&format!("k{i}")).unwrap();
+            let state = state.clone();
+            std::thread::spawn(move || partii_get_shared(&url, &state))
+        })
+        .collect();
+    for fetch in fetches {
+        let response = fetch.join().unwrap();
+        assert!(!response.is_network_error(), "{:?}", response.get_network_error());
+        assert!(response.actual_response().status.code().is_success());
+    }
+    let max_open = max_open.load(Ordering::SeqCst);
+    assert!(
+        (1..=DEFAULT_HTTP1_HOST_LIMIT).contains(&max_open),
+        "{max_open} keep-alive connections open at once to one host (cap {DEFAULT_HTTP1_HOST_LIMIT})"
+    );
+}
+
+fn partii_unix_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+}
+
+/// partii diagnostic (hatlab ac060615 saw 7 in the keep-alive test): the same load, printing a timeline of the
+/// server's accept / close-seen per socket (with the client's port) and each fetch's start / end, in unix
+/// microseconds. Each `fetch` here makes its own FetchContext and so its own HTTP client and pool. (Fork commit
+/// 4119238af9 also had a connector slot trace, PARTII_HTTP1_SLOT_TRACE, used for the 12-03 timeline.)
+///   cargo test -p servo-net --test main -- --ignored diag_partii --nocapture
+#[test]
+#[ignore]
+fn diag_partii_keep_alive_connection_timeline() {
+    let events = Arc::new(Mutex::new(Vec::<(u128, String)>::new()));
+    let open = Arc::new(AtomicUsize::new(0));
+    let (events2, open2) = (events.clone(), open.clone());
+    let url = raw_http_server(move |n, mut stream| {
+        let peer = stream.peer_addr().map(|a| a.port()).unwrap_or(0);
+        let now = open2.fetch_add(1, Ordering::SeqCst) + 1;
+        events2
+            .lock()
+            .push((partii_unix_us(), format!("server accept sock {n} port {peer} (open {now})")));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut served = 0;
+        loop {
+            let mut probe = [0u8; 1];
+            match stream.peek(&mut probe) {
+                Ok(k) if k > 0 => {},
+                _ => break,
+            }
+            read_request_head(&mut stream);
+            std::thread::sleep(Duration::from_millis(10));
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .is_err()
+            {
+                break;
+            }
+            served += 1;
+        }
+        let left = open2.fetch_sub(1, Ordering::SeqCst) - 1;
+        events2.lock().push((
+            partii_unix_us(),
+            format!("server close-seen sock {n} port {peer} after {served} req (open {left})"),
+        ));
+    });
+    let fetches: Vec<_> = (0..48)
+        .map(|i| {
+            let url = url.join(&format!("d{i}")).unwrap();
+            let events = events.clone();
+            std::thread::spawn(move || {
+                events
+                    .lock()
+                    .push((partii_unix_us(), format!("client fetch {i} start")));
+                let response = partii_get(&url);
+                events.lock().push((
+                    partii_unix_us(),
+                    format!(
+                        "client fetch {i} end (its client dropped) ok={}",
+                        !response.is_network_error()
+                    ),
+                ));
+            })
+        })
+        .collect();
+    for fetch in fetches {
+        fetch.join().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut events = events.lock().clone();
+    events.sort();
+    let mut max_open = 0;
+    for (t, e) in &events {
+        if let Some(n) = e
+            .split("(open ")
+            .nth(1)
+            .and_then(|x| x.trim_end_matches(')').parse::<usize>().ok())
+        {
+            max_open = max_open.max(n);
+        }
+        println!("DIAG {t} {e}");
+    }
+    println!("DIAG max open at once (server view): {max_open}");
 }

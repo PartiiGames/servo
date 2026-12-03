@@ -118,6 +118,8 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
 pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: Option<TlsHandshakeInfo>,
+    /// partii: this connection's per-host slot (plain http only), freed when the connection is dropped.
+    host_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -178,6 +180,7 @@ where
             MaybeHttpsStream::Http(inner) => Self {
                 inner: MaybeHttpsStream::Http(inner),
                 tls_info: None,
+                host_slot: None,
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -186,6 +189,7 @@ where
                 Self {
                     inner: MaybeHttpsStream::Https(tls_stream),
                     tls_info: Some(tls_info),
+                    host_slot: None,
                 }
             },
         }
@@ -286,12 +290,46 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
+        // partii: a plain-http connection waits for one of its host's slots before it connects (the inner future
+        // does nothing until polled) and keeps it for its whole life, so a host never has more than
+        // `http1_host_limit()` connections open, idle pooled ones included (as browsers: 6 per host).
+        let slot = http1_host_connection_slot(&dst);
         let future = self.inner.call(dst);
         Box::pin(async move {
+            let host_slot = match slot {
+                Some(slot) => slot.await,
+                None => None,
+            };
             let stream = future.await.map_err(|error| -> BoxError { error })?;
-            Ok(InstrumentedStream::from_maybe_https_stream(stream))
+            let mut stream = InstrumentedStream::from_maybe_https_stream(stream);
+            stream.host_slot = host_slot;
+            Ok(stream)
         })
     }
+}
+
+/// partii (stream sm-pgo, 12-03): one semaphore per `host:port` reached over plain http, one permit per open
+/// connection (see `crate::http_loader::http1_host_limit`).
+static HTTP1_HOST_CONNECTION_SLOTS: LazyLock<
+    std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+> = LazyLock::new(Default::default);
+
+/// A future for a connection slot of `dst`'s host, or `None` when `dst` is not plain http or the cap is off.
+fn http1_host_connection_slot(
+    dst: &Destination,
+) -> Option<impl Future<Output = Option<tokio::sync::OwnedSemaphorePermit>> + Send + 'static> {
+    let limit = crate::http_loader::http1_host_limit();
+    if limit == 0 || dst.scheme_str() != Some("http") {
+        return None;
+    }
+    let key = format!("{}:{}", dst.host()?, dst.port_u16().unwrap_or(80));
+    let semaphore = HTTP1_HOST_CONNECTION_SLOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
+        .clone();
+    Some(async move { semaphore.acquire_owned().await.ok() })
 }
 
 pub type Connector = InstrumentedConnector<ServoHttpConnector>;
