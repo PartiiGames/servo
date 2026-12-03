@@ -1146,6 +1146,9 @@ impl ScriptThread {
                 .get()
                 .is_none_or(|last| now.saturating_duration_since(last) >= min)
         };
+        if raf_anchor_guard() {
+            return since_last(frame_period().mul_f64(0.85));
+        }
         if !raf_tick_guard() {
             return since_last(raf_min_gap());
         }
@@ -1154,6 +1157,32 @@ impl ScriptThread {
         } else {
             since_last(frame_period().mul_f64(0.85))
         }
+    }
+
+    /// Partii: the time this run of the rAF callbacks counts from. Anchor guard
+    /// (PARTII_RAF_GUARD=anchor): when a renderer tick came since they last ran, the tick's arrival
+    /// (the frame grid), even if the run itself started later; otherwise `now`. So a run that
+    /// starts late does not push the next tick under the 0.85-frame guard (gate 1's one frame a
+    /// second at 60 fps), and a missed tick still gets the timer one frame after the anchor (gate
+    /// 2's tick guard waited for the next tick: 33 ms frames on glitterfall).
+    fn animation_frame_anchor(&self, now: Instant) -> Instant {
+        if raf_anchor_guard() && self.animation_ticks.get() != self.animation_frame_tick.get() {
+            // Only a tick that was itself due (0.85 frame after the previous anchor): a tick that
+            // came just after a timer-driven run must not anchor the next run near it.
+            let due_after = self
+                .last_animation_frame_callbacks_time
+                .get()
+                .map(|last| last + frame_period().mul_f64(0.85));
+            if let Some(t) = self.last_animation_tick_time.get() {
+                if t <= now &&
+                    now.saturating_duration_since(t) < frame_period() &&
+                    due_after.is_none_or(|d| t >= d)
+                {
+                    return t;
+                }
+            }
+        }
+        now
     }
 
     /// Partii: tick guard on and a renderer tick came within the last 1.5 frames.
@@ -1313,7 +1342,8 @@ impl ScriptThread {
                 // > relevant global object as the timestamp.
                 if animation_frame_due {
                     if document.has_active_request_animation_frame_callbacks() {
-                        self.last_animation_frame_callbacks_time.set(Some(now));
+                        self.last_animation_frame_callbacks_time
+                            .set(Some(self.animation_frame_anchor(now)));
                         self.animation_frame_tick.set(self.animation_ticks.get());
                     }
                     document.run_the_animation_frame_callbacks(cx);
@@ -5095,6 +5125,12 @@ fn frame_period() -> Duration {
 /// 16 ms median interval (macq 2684). Callbacks that are not due yet wait until one frame after
 /// they last ran (`animation_frame_deferred`), never earlier, so a slow frame is never followed
 /// by a pulled-in one.
+/// Partii: PARTII_RAF_GUARD=anchor (see `ScriptThread::animation_frame_anchor`).
+fn raf_anchor_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("anchor"))
+}
+
 /// Partii: PARTII_RAF_GUARD=tick (see `ScriptThread::animation_frame_due`).
 fn raf_tick_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
