@@ -519,10 +519,13 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 /// keep at most 6 HTTP/1.1 connections per host. Without it the hyper client opens one connection per request, and a
 /// page that starts hundreds of fetches at once (JetStream's preload: 200-360 connections open at once) overflows the
 /// server's listen queue (macOS caps it at kern.ipc.somaxconn, 128): the kernel refuses or resets connections and the
-/// fetches fail. `PARTII_HTTP1_HOST_LIMIT=<n>` changes the cap, 0 turns it off (for A/Bs).
+/// fetches fail. `PARTII_HTTP1_HOST_LIMIT=<n>` changes the cap, 0 turns it off (for A/Bs). Two layers use it: requests
+/// in flight (here) and open connections, idle pooled ones included (`connector.rs`, `http1_host_connection_slot`):
+/// a finished request frees its slot a moment before hyper returns its connection to the pool, so the request cap
+/// alone let a 7th connection open (hatlab 5a904b51).
 const DEFAULT_HTTP1_HOST_LIMIT: usize = 6;
 
-fn http1_host_limit() -> usize {
+pub(crate) fn http1_host_limit() -> usize {
     static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("PARTII_HTTP1_HOST_LIMIT")
             .ok()
