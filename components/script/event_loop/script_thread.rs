@@ -302,6 +302,9 @@ pub struct ScriptThread {
     animation_ticks: Cell<u64>,
     animation_frame_tick: Cell<u64>,
     last_animation_tick_time: Cell<Option<Instant>>,
+    /// Partii (perf, 12-03, PARTII_RAF_GUARD=grid): the rAF callbacks last ran with no new renderer
+    /// tick (the deferral timer or another rendering opportunity), not for a tick.
+    animation_frame_off_tick: Cell<bool>,
     /// The deadline of the last idle period (requestIdleCallback): the next one starts after it.
     idle_period_end: Cell<Option<Instant>>,
     /// A wake-up timer is scheduled for this time, to start the next idle period.
@@ -989,6 +992,7 @@ impl ScriptThread {
                     animation_ticks: Default::default(),
                     animation_frame_tick: Default::default(),
                     last_animation_tick_time: Default::default(),
+                    animation_frame_off_tick: Default::default(),
                     idle_period_end: Default::default(),
                     idle_wake_at: Default::default(),
                     window_proxies: Default::default(),
@@ -1149,6 +1153,13 @@ impl ScriptThread {
         if raf_anchor_guard() {
             return since_last(frame_period().mul_f64(0.85));
         }
+        if raf_grid_guard() {
+            // A renderer tick after an off-tick run takes the grid back at half a frame, so a
+            // timer-driven run never keeps refusing the ticks behind it (gate 3's lost tick).
+            let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
+            let frac = if new_tick && self.animation_frame_off_tick.get() { 0.5 } else { 0.85 };
+            return since_last(frame_period().mul_f64(frac));
+        }
         if !raf_tick_guard() {
             return since_last(raf_min_gap());
         }
@@ -1166,6 +1177,24 @@ impl ScriptThread {
     /// second at 60 fps), and a missed tick still gets the timer one frame after the anchor (gate
     /// 2's tick guard waited for the next tick: 33 ms frames on glitterfall).
     fn animation_frame_anchor(&self, now: Instant) -> Instant {
+        if raf_grid_guard() {
+            // Grid guard (PARTII_RAF_GUARD=grid): a run between 0.85 and 1.25 frames after the
+            // last anchor counts from one frame after it, so neither a late tick (stamped when the
+            // script thread handles it) nor a late timer moves the grid; gate 3's anchor took
+            // `now` there and drifted a fraction of a millisecond a frame, about one frame a
+            // second. Earlier runs count from `now`; later ones (a slow frame) from `now` too, so
+            // nothing is pulled in after a slow frame.
+            self.animation_frame_off_tick
+                .set(self.animation_ticks.get() == self.animation_frame_tick.get());
+            let period = frame_period();
+            if let Some(last) = self.last_animation_frame_callbacks_time.get() {
+                let since = now.saturating_duration_since(last);
+                if since >= period.mul_f64(0.85) && since < period.mul_f64(1.25) {
+                    return (last + period).min(now);
+                }
+            }
+            return now;
+        }
         if raf_anchor_guard() && self.animation_ticks.get() != self.animation_frame_tick.get() {
             // Only a tick that was itself due (0.85 frame after the previous anchor): a tick that
             // came just after a timer-driven run must not anchor the next run near it.
@@ -5129,6 +5158,12 @@ fn frame_period() -> Duration {
 fn raf_anchor_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("anchor"))
+}
+
+/// Partii: PARTII_RAF_GUARD=grid (see `ScriptThread::animation_frame_anchor`).
+fn raf_grid_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid"))
 }
 
 /// Partii: PARTII_RAF_GUARD=tick (see `ScriptThread::animation_frame_due`).
