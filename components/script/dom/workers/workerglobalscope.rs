@@ -724,13 +724,15 @@ impl WorkerGlobalScope {
             let cx = &mut realm.current_realm();
             define_all_exposed_interfaces(cx, self.upcast());
             // Partii: `globalThis.partii` (read-only; partiiwasm::PARTII_GLOBAL_JS) before the worker's script.
-            let _ = self.upcast::<GlobalScope>().evaluate_js_on_global(
-                cx,
-                crate::dom::partiiwasm::PARTII_GLOBAL_JS.into(),
-                "partii-global.js",
-                None,
-                None,
-            );
+            if crate::dom::partiiwasm::partii_global_enabled() {
+                let _ = self.upcast::<GlobalScope>().evaluate_js_on_global(
+                    cx,
+                    crate::dom::partiiwasm::PARTII_GLOBAL_JS.into(),
+                    "partii-global.js",
+                    None,
+                    None,
+                );
+            }
             // Partii console mode: the embedder's prelude (the WebAssembly stand-in over PartiiWasm)
             // runs before the worker's script, as it does on pages and in AudioWorklets.
             if let Some(js) = crate::dom::partiiwasm::worklet_prelude() {

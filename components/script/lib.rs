@@ -66,5 +66,7 @@ pub use crate::engine::init::init;
 /// Partii: hot functions compiled ahead of time, called from pages through `PartiiHot` (console mode).
 pub mod partii_hot {
     pub use crate::dom::partiihot::{HotArg, HotFunction, HotWrapper, register_hot_functions, set_js_thread_hook};
-    pub use crate::dom::partiiwasm::{PARTII_GLOBAL_JS, WasmModuleTable, register_wasm_modules, set_worklet_prelude};
+    pub use crate::dom::partiiwasm::{
+        PARTII_GLOBAL_JS, WasmModuleTable, partii_global_enabled, register_wasm_modules, set_worklet_prelude,
+    };
 }

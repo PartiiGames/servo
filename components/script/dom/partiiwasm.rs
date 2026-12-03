@@ -119,6 +119,14 @@ pub const PARTII_GLOBAL_JS: &str = "(function(){if(Object.getOwnPropertyDescript
     Object.defineProperty(globalThis,'partii',{value:Object.freeze({wasmArgBlock:true}),\
     writable:false,enumerable:false,configurable:false});})();";
 
+/// Kill switch for `globalThis.partii` (same binary for both A/B arms, and off in the field if needed):
+/// env `PARTII_WASM_ARGBLOCK=0` leaves the global out of every page and worker, so Hot TS shims use the
+/// wide exports. Any other value, or unset, keeps it. Read once per process.
+pub fn partii_global_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_WASM_ARGBLOCK").as_deref() != Ok("0"))
+}
+
 /// Script the embedder runs in every AudioWorkletGlobalScope and WorkerGlobalScope (dedicated, shared)
 /// before their scripts (console mode: the `WebAssembly` stand-in over PartiiWasm). Call once, before any
 /// page runs; later calls are ignored.
