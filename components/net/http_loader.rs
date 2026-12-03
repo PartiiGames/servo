@@ -515,8 +515,6 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
-#[expect(clippy::too_many_arguments)]
-#[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
 /// partii (stream sm-pgo, 12-03): at most this many requests in flight per host over plain `http:`, as browsers
 /// keep at most 6 HTTP/1.1 connections per host. Without it the hyper client opens one connection per request, and a
 /// page that starts hundreds of fetches at once (JetStream's preload: 200-360 connections open at once) overflows the
@@ -617,6 +615,8 @@ async fn request_with_one_retry(
 }
 
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
+#[expect(clippy::too_many_arguments)]
+#[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
 async fn obtain_response(
     client: &ServoClient,
     url: &ServoUrl,
