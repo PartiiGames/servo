@@ -503,4 +503,3 @@ mod tests {
         assert!(!TransformValue::matrix([1., 0., 0., 1., f64::INFINITY, 0.]).is_finite());
     }
 }
-}
