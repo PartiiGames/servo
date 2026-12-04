@@ -28,7 +28,7 @@ use crate::dom::window::Window;
 ///
 /// <https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransform>
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TransformKind {
+pub enum TransformKind {
     Matrix = 1,
     Translate = 2,
     Scale = 3,
@@ -40,20 +40,20 @@ pub(crate) enum TransformKind {
 /// The value of an `SVGTransform`: its type, its matrix (`a b c d e f`), its angle and,
 /// for a rotation, its center (kept so the attribute serializes as it was given).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct TransformValue {
-    pub(crate) kind: TransformKind,
-    pub(crate) matrix: [f64; 6],
-    pub(crate) angle: f32,
-    pub(crate) center: (f32, f32),
+pub struct TransformValue {
+    pub kind: TransformKind,
+    pub matrix: [f64; 6],
+    pub angle: f32,
+    pub center: (f32, f32),
 }
 
 impl TransformValue {
     /// `matrix(1 0 0 1 0 0)`: what `createSVGTransform()` returns.
-    pub(crate) fn identity() -> TransformValue {
+    pub fn identity() -> TransformValue {
         TransformValue::matrix([1., 0., 0., 1., 0., 0.])
     }
 
-    pub(crate) fn matrix(matrix: [f64; 6]) -> TransformValue {
+    pub fn matrix(matrix: [f64; 6]) -> TransformValue {
         TransformValue {
             kind: TransformKind::Matrix,
             matrix,
@@ -120,7 +120,7 @@ impl TransformValue {
 
     /// Whether every matrix component is finite. A non-finite value is never written to
     /// the attribute (`matrix(NaN ...)` would not parse back).
-    pub(crate) fn is_finite(&self) -> bool {
+    pub fn is_finite(&self) -> bool {
         self.matrix.iter().all(|v| v.is_finite())
     }
 
@@ -138,7 +138,7 @@ impl TransformValue {
     /// all-whitespace value, and `none`, are the empty list.
     ///
     /// <https://svgwg.org/svg2-draft/coords.html#TransformProperty>
-    pub(crate) fn parse_list(input: &str) -> Option<Vec<TransformValue>> {
+    pub fn parse_list(input: &str) -> Option<Vec<TransformValue>> {
         let mut rest = skip_wsp(input).trim_end_matches(WSP);
         let mut list = Vec::new();
         if rest == "none" {
@@ -201,7 +201,7 @@ impl TransformValue {
     }
 
     /// The `<transform-list>` text for `list`, as written back to the attribute.
-    pub(crate) fn serialize_list(list: &[TransformValue]) -> String {
+    pub fn serialize_list(list: &[TransformValue]) -> String {
         list.iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -450,61 +450,5 @@ impl SVGTransformMethods<crate::DomTypeHolder> for SVGTransform {
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setSkewY>
     fn SetSkewY(&self, cx: &mut JSContext, angle: Finite<f32>) -> ErrorResult {
         self.change(cx, TransformValue::skew_y(*angle))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_and_serializes() {
-        let list = TransformValue::parse_list("scale(2, 2) translate(10 10)").unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].kind, TransformKind::Scale);
-        assert_eq!(
-            TransformValue::serialize_list(&list),
-            "scale(2 2) translate(10 10)"
-        );
-        assert_eq!(TransformValue::parse_list(" none ").unwrap().len(), 0);
-        assert_eq!(TransformValue::parse_list("").unwrap().len(), 0);
-        assert!(TransformValue::parse_list("translate(1,2) foo(3)").is_none());
-        assert!(TransformValue::parse_list("rotate(1 2)").is_none());
-        let r = TransformValue::parse_list("rotate(90)").unwrap()[0];
-        assert!((r.matrix[1] - 1.).abs() < 1e-12 && r.matrix[0].abs() < 1e-12);
-        assert_eq!(r.to_string(), "rotate(90)");
-        let m = TransformValue::parse_list("matrix(1,2,3,4,5,6),translate(-1-2)").unwrap();
-        assert_eq!(m.len(), 2);
-        assert_eq!(m[1].matrix[4], -1.);
-        assert_eq!(m[1].matrix[5], -2.);
-    }
-
-    #[test]
-    fn whitespace_and_commas() {
-        assert_eq!(TransformValue::parse_list("none ").unwrap().len(), 0);
-        assert_eq!(TransformValue::parse_list("\t none \n").unwrap().len(), 0);
-        assert_eq!(
-            TransformValue::parse_list(" translate(1) ").unwrap().len(),
-            1
-        );
-        assert!(TransformValue::parse_list("translate(1,)").is_none());
-        assert!(TransformValue::parse_list("translate(1, )").is_none());
-        assert!(TransformValue::parse_list("none translate(1)").is_none());
-    }
-
-    #[test]
-    fn matrix_serializes_as_float() {
-        let m = TransformValue::parse_list("matrix(0.1 0.2 0.3 0.4 0.5 0.6)").unwrap();
-        assert_eq!(
-            TransformValue::serialize_list(&m),
-            "matrix(0.1 0.2 0.3 0.4 0.5 0.6)"
-        );
-    }
-
-    #[test]
-    fn non_finite() {
-        assert!(TransformValue::identity().is_finite());
-        assert!(!TransformValue::matrix([f64::NAN, 0., 0., 1., 0., 0.]).is_finite());
-        assert!(!TransformValue::matrix([1., 0., 0., 1., f64::INFINITY, 0.]).is_finite());
     }
 }

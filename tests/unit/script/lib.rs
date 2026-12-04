@@ -13,6 +13,8 @@ mod size_of;
 #[cfg(test)]
 mod srcset;
 #[cfg(test)]
+mod svgtransform;
+#[cfg(test)]
 mod textinput;
 #[cfg(test)]
 mod timeranges;
