@@ -96,13 +96,19 @@ test(() => {
   ctx.fillRect(0, 0, 4, 4);
   const d = ctx.getImageData(0, 0, 2, 2);
   const kept = d.data;
-  canvas.width = 8;  // resets and resizes the bitmap
+  canvas.width = 8;  // resets and resizes the bitmap (now 8x4)
+  canvas.height = 8;  // and again (8x8)
   assert_equals(d.data, kept, "same array after the canvas resize");
   assert_equals(d.data.length, 16);
   assert_array_equals(Array.from(d.data.slice(0, 4)), [0, 255, 0, 255], "contents unchanged");
   assert_array_equals(pixel(0, 0), [0, 0, 0, 0], "the canvas itself was cleared");
   ctx.putImageData(d, 3, 3);
-  assert_array_equals(pixel(3, 3), [0, 255, 0, 255]);
-  assert_array_equals(pixel(4, 4), [0, 255, 0, 255]);
+  assert_array_equals(pixel(3, 3), [0, 255, 0, 255], "top-left of the put");
+  assert_array_equals(pixel(4, 4), [0, 255, 0, 255], "bottom-right of the put, inside the 8x8 canvas");
+  assert_array_equals(pixel(5, 5), [0, 0, 0, 0], "outside the put");
+  canvas.height = 4;  // 8x4: the put's bottom row would be outside
+  ctx.putImageData(d, 3, 3);
+  assert_array_equals(pixel(4, 3), [0, 255, 0, 255], "row 3 is inside the 8x4 canvas");
+  assert_array_equals(pixel(4, 4), [0, 0, 0, 0], "row 4 is outside the canvas: transparent black");
 }, "an ImageData taken before a canvas resize keeps its array and still draws");
 </script>
