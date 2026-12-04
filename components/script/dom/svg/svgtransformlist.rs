@@ -240,9 +240,8 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
             &mut self.items.borrow_mut()[index as usize],
             Dom::from_ref(&*item),
         );
-        if !std::ptr::eq(&*old, &*item) {
-            old.detach();
-        }
+        // `adopt` copies an item that is already in a list, so `old` is never `item`.
+        old.detach();
         self.write_back(cx);
         Ok(item)
     }

@@ -118,6 +118,12 @@ impl TransformValue {
         }
     }
 
+    /// Whether every matrix component is finite. A non-finite value is never written to
+    /// the attribute (`matrix(NaN ...)` would not parse back).
+    pub(crate) fn is_finite(&self) -> bool {
+        self.matrix.iter().all(|v| v.is_finite())
+    }
+
     pub(crate) fn to_transform2d(self) -> Transform2D<f64> {
         let [a, b, c, d, e, f] = self.matrix;
         Transform2D::new(a, b, c, d, e, f)
@@ -133,7 +139,7 @@ impl TransformValue {
     ///
     /// <https://svgwg.org/svg2-draft/coords.html#TransformProperty>
     pub(crate) fn parse_list(input: &str) -> Option<Vec<TransformValue>> {
-        let mut rest = skip_wsp(input);
+        let mut rest = skip_wsp(input).trim_end_matches(WSP);
         let mut list = Vec::new();
         if rest == "none" {
             return Some(list);
@@ -157,6 +163,10 @@ impl TransformValue {
                 if !args.is_empty() {
                     if let Some(after) = rest.strip_prefix(',') {
                         rest = skip_wsp(after);
+                        // A comma must be followed by a number: `translate(1,)` is invalid.
+                        if rest.starts_with(')') {
+                            return None;
+                        }
                     }
                 }
                 let (value, after) = parse_number_prefix(rest)?;
@@ -208,7 +218,16 @@ impl fmt::Display for TransformValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [a, b, c, d, e, f] = self.matrix;
         match self.kind {
-            TransformKind::Matrix => write!(formatter, "matrix({a} {b} {c} {d} {e} {f})"),
+            TransformKind::Matrix => write!(
+                formatter,
+                "matrix({} {} {} {} {} {})",
+                float(a),
+                float(b),
+                float(c),
+                float(d),
+                float(e),
+                float(f)
+            ),
             TransformKind::Translate => {
                 write!(formatter, "translate({} {})", float(e), float(f))
             },
@@ -227,8 +246,22 @@ impl fmt::Display for TransformValue {
     }
 }
 
+const WSP: [char; 5] = [' ', '\t', '\n', '\r', '\x0C'];
+
+/// The `matrix` value for a `DOMMatrix2DInit` (`setMatrix`, `createSVGTransformFromMatrix`).
+/// SVG 2 defers to `DOMMatrix.fromMatrix`, which takes non-finite members, but such a value
+/// cannot be written to the attribute: a TypeError, as Gecko throws for these.
+pub(crate) fn matrix_value(init: &DOMMatrix2DInit) -> Fallible<TransformValue> {
+    let m = dommatrix2dinit_to_matrix(init)?;
+    let value = TransformValue::matrix([m.m11, m.m12, m.m21, m.m22, m.m31, m.m32]);
+    if !value.is_finite() {
+        return Err(Error::Type(c"The matrix has a non-finite value.".to_owned()));
+    }
+    Ok(value)
+}
+
 fn skip_wsp(input: &str) -> &str {
-    input.trim_start_matches([' ', '\t', '\n', '\r', '\x0C'])
+    input.trim_start_matches(WSP)
 }
 
 /// <https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransform>
@@ -275,12 +308,7 @@ impl SVGTransform {
         window: &Window,
         init: &DOMMatrix2DInit,
     ) -> Fallible<DomRoot<SVGTransform>> {
-        let m = dommatrix2dinit_to_matrix(init)?;
-        Ok(SVGTransform::new(
-            cx,
-            window,
-            TransformValue::matrix([m.m11, m.m12, m.m21, m.m22, m.m31, m.m32]),
-        ))
+        Ok(SVGTransform::new(cx, window, matrix_value(init)?))
     }
 
     pub(crate) fn value(&self) -> TransformValue {
@@ -338,18 +366,21 @@ impl SVGTransform {
     ///
     /// <https://svgwg.org/svg2-draft/coords.html#TransformMatrixObject>
     pub(crate) fn matrix_changed(&self, cx: &mut JSContext, matrix: &Transform3D<f64>) {
-        if self.read_only.get() {
-            // An animVal item: the next read of the list puts the base value back.
-            return;
-        }
         let value = TransformValue::matrix([
             matrix.m11, matrix.m12, matrix.m21, matrix.m22, matrix.m41, matrix.m42,
         ]);
+        if self.read_only.get() || !value.is_finite() {
+            // An animVal item cannot change, and a non-finite matrix cannot be written to
+            // the attribute: put the matrix object back to the item's value.
+            self.set_value(self.value.get());
+            return;
+        }
         if let Some(list) = self.list.get() {
             list.synchronize(cx);
         }
-        // Not set_value: the matrix object already holds these components.
-        self.value.set(value);
+        // set_value, not value.set: the re-read above may have changed the other components
+        // of the matrix object, which must match what is written back.
+        self.set_value(value);
         if let Some(list) = self.list.get() {
             list.write_back(cx);
         }
@@ -384,11 +415,8 @@ impl SVGTransformMethods<crate::DomTypeHolder> for SVGTransform {
         if self.read_only.get() {
             return Err(Error::NoModificationAllowed(None));
         }
-        let m = dommatrix2dinit_to_matrix(matrix)?;
-        self.change(
-            cx,
-            TransformValue::matrix([m.m11, m.m12, m.m21, m.m22, m.m31, m.m32]),
-        )
+        let value = matrix_value(matrix)?;
+        self.change(cx, value)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setTranslate>
@@ -448,4 +476,31 @@ mod tests {
         assert_eq!(m[1].matrix[4], -1.);
         assert_eq!(m[1].matrix[5], -2.);
     }
+
+    #[test]
+    fn whitespace_and_commas() {
+        assert_eq!(TransformValue::parse_list("none ").unwrap().len(), 0);
+        assert_eq!(TransformValue::parse_list("\t none \n").unwrap().len(), 0);
+        assert_eq!(TransformValue::parse_list(" translate(1) ").unwrap().len(), 1);
+        assert!(TransformValue::parse_list("translate(1,)").is_none());
+        assert!(TransformValue::parse_list("translate(1, )").is_none());
+        assert!(TransformValue::parse_list("none translate(1)").is_none());
+    }
+
+    #[test]
+    fn matrix_serializes_as_float() {
+        let m = TransformValue::parse_list("matrix(0.1 0.2 0.3 0.4 0.5 0.6)").unwrap();
+        assert_eq!(
+            TransformValue::serialize_list(&m),
+            "matrix(0.1 0.2 0.3 0.4 0.5 0.6)"
+        );
+    }
+
+    #[test]
+    fn non_finite() {
+        assert!(TransformValue::identity().is_finite());
+        assert!(!TransformValue::matrix([f64::NAN, 0., 0., 1., 0., 0.]).is_finite());
+        assert!(!TransformValue::matrix([1., 0., 0., 1., f64::INFINITY, 0.]).is_finite());
+    }
+}
 }

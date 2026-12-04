@@ -97,6 +97,9 @@ impl SVGElement {
             .upcast::<Node>()
             .ancestors()
             .filter_map(DomRoot::downcast::<SVGSVGElement>)
+            // Nothing to drop until it has been serialized, or again since the last drop:
+            // keeps tree building and repeated changes from touching the image caches.
+            .filter(|svg| svg.has_cached_serialization())
             .collect();
         for svg in svgs {
             svg.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
@@ -143,30 +146,30 @@ impl VirtualMethods for SVGElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         matches!(
             attr.local_name(),
-            &local_name!("fill")
-                | &local_name!("fill-opacity")
-                | &local_name!("fill-rule")
-                | &local_name!("stroke")
-                | &local_name!("stroke-width")
-                | &local_name!("stroke-linecap")
-                | &local_name!("stroke-linejoin")
-                | &local_name!("stroke-dasharray")
-                | &local_name!("stroke-dashoffset")
-                | &local_name!("stroke-miterlimit")
-                | &local_name!("stroke-opacity")
-                | &local_name!("display")
-                | &local_name!("visibility")
-                | &local_name!("opacity")
-                | &local_name!("cx")
-                | &local_name!("cy")
-                | &local_name!("r")
-                | &local_name!("rx")
-                | &local_name!("ry")
-                | &local_name!("x")
-                | &local_name!("y")
-                | &local_name!("width")
-                | &local_name!("height")
-                | &local_name!("d")
+            &local_name!("fill") |
+                &local_name!("fill-opacity") |
+                &local_name!("fill-rule") |
+                &local_name!("stroke") |
+                &local_name!("stroke-width") |
+                &local_name!("stroke-linecap") |
+                &local_name!("stroke-linejoin") |
+                &local_name!("stroke-dasharray") |
+                &local_name!("stroke-dashoffset") |
+                &local_name!("stroke-miterlimit") |
+                &local_name!("stroke-opacity") |
+                &local_name!("display") |
+                &local_name!("visibility") |
+                &local_name!("opacity") |
+                &local_name!("cx") |
+                &local_name!("cy") |
+                &local_name!("r") |
+                &local_name!("rx") |
+                &local_name!("ry") |
+                &local_name!("x") |
+                &local_name!("y") |
+                &local_name!("width") |
+                &local_name!("height") |
+                &local_name!("d")
         ) || self
             .super_type()
             .unwrap()

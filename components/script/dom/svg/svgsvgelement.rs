@@ -140,8 +140,8 @@ impl SVGSVGElement {
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
         for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>()
-                && element.local_name() == &local_name!("use")
+            if let Some(element) = node.downcast::<Element>() &&
+                element.local_name() == &local_name!("use")
             {
                 self.process_single_use_element(cx, element, root_node)
             }
@@ -189,6 +189,12 @@ impl SVGSVGElement {
             None,
         );
         let _ = root_node.AppendChild(cx, &cloned_node);
+    }
+
+    /// Whether a serialization (or a failed attempt) is cached, i.e. there is something
+    /// for `invalidate_cached_serialized_subtree_and_rasterization_result` to drop.
+    pub(crate) fn has_cached_serialization(&self) -> bool {
+        self.cached_serialized_data_url.borrow().is_some()
     }
 
     pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(
