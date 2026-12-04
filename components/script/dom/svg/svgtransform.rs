@@ -351,7 +351,9 @@ impl SVGTransform {
     /// list, the list is brought up to date with its attribute first and written back after.
     fn change(&self, cx: &mut JSContext, value: TransformValue) -> ErrorResult {
         if self.read_only.get() {
-            return Err(Error::NoModificationAllowed(None));
+            return Err(Error::NoModificationAllowed(Some(
+                "This SVGTransform is read only".into(),
+            )));
         }
         if let Some(list) = self.list.get() {
             list.synchronize(cx);
@@ -415,7 +417,9 @@ impl SVGTransformMethods<crate::DomTypeHolder> for SVGTransform {
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setMatrix>
     fn SetMatrix(&self, cx: &mut JSContext, matrix: &DOMMatrix2DInit) -> ErrorResult {
         if self.read_only.get() {
-            return Err(Error::NoModificationAllowed(None));
+            return Err(Error::NoModificationAllowed(Some(
+                "This SVGTransform is read only".into(),
+            )));
         }
         let value = matrix_value(matrix)?;
         self.change(cx, value)

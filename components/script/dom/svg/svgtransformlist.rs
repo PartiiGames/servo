@@ -121,7 +121,9 @@ impl SVGTransformList {
 
     fn check_writable(&self) -> ErrorResult {
         if self.read_only {
-            return Err(Error::NoModificationAllowed(None));
+            return Err(Error::NoModificationAllowed(Some(
+                "This SVGTransformList is read only".into(),
+            )));
         }
         Ok(())
     }
@@ -198,7 +200,8 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGNameList__getItem>
     fn GetItem(&self, cx: &mut JSContext, index: u32) -> Fallible<DomRoot<SVGTransform>> {
         self.synchronize(cx);
-        self.item(index).ok_or(Error::IndexSize(None))
+        self.item(index)
+            .ok_or(Error::IndexSize(Some("Index out of range".into())))
     }
 
     /// The indexed getter (`list[i]`).
@@ -233,7 +236,7 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         self.check_writable()?;
         self.synchronize(cx);
         if index >= self.len() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("Index out of range".into())));
         }
         let item = self.adopt(cx, new_item);
         let old = std::mem::replace(
@@ -251,7 +254,7 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         self.check_writable()?;
         self.synchronize(cx);
         if index >= self.len() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("Index out of range".into())));
         }
         let item = self.items.borrow_mut().remove(index as usize).as_rooted();
         item.detach();
