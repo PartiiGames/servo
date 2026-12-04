@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline SVG paints currentColor with the element's CSS color, with and without use elements</title>
+<link rel="match" href="svg-current-color-ref.html">
+<style>
+  body { margin: 0; }
+  .row { display: flex; gap: 10px; }
+  svg { display: block; width: 50px; height: 50px; }
+  .hidden { position: absolute; width: 0; height: 0; }
+</style>
+<svg class="hidden" aria-hidden="true">
+  <defs><rect id="shared" width="50" height="50" fill="currentColor"/></defs>
+</svg>
+<div class="row">
+  <!-- No use element and no color attribute: serialized without cloning. -->
+  <svg viewBox="0 0 50 50" style="color: green"><rect width="50" height="50" fill="currentColor"/></svg>
+  <!-- A use element that points outside this svg: the clone path inlines it. -->
+  <svg viewBox="0 0 50 50" style="color: green"><use href="#shared"/></svg>
+  <!-- A color attribute on the root: the CSS color wins, as before. -->
+  <svg viewBox="0 0 50 50" color="red" style="color: green"><rect width="50" height="50" fill="currentColor"/></svg>
+  <!-- Inherited color and markup characters in the subtree. -->
+  <div style="color: green"><svg viewBox="0 0 50 50"><title>a &amp; b &lt; c "d"</title><rect width="50" height="50" fill="currentColor"/></svg></div>
+</div>

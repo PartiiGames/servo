@@ -89,6 +89,78 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
+        // its root the element's CSS `color`.
+        let color = self
+            .upcast::<Element>()
+            .style_without_reflow()
+            .map(|style| style.get_inherited_text().color);
+        *self.serialized_color.borrow_mut() = color;
+
+        let xml_source = match self.serialize_without_clone(color) {
+            Some(xml_source) => Ok(xml_source),
+            None => self.serialize_clone(cx, color),
+        };
+        let Ok(xml_source) = xml_source else {
+            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            return;
+        };
+
+        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
+        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
+        match ServoUrl::parse(&data_url) {
+            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
+            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+        };
+    }
+
+    /// Serialize the live subtree when it needs no rewriting: no `<use>` to inline and no
+    /// `color` attribute on the root to replace. Cloning the subtree first was the larger
+    /// part of the cost (new nodes and reflectors, then GC tracing them). Returns `None`
+    /// when the clone path is needed.
+    fn serialize_without_clone(&self, color: Option<AbsoluteColor>) -> Option<String> {
+        let element = self.upcast::<Element>();
+        if element.has_attribute(&local_name!("color")) {
+            return None;
+        }
+        let node = self.upcast::<Node>();
+        if node.traverse_preorder(ShadowIncluding::No).any(|node| {
+            node.downcast::<Element>()
+                .is_some_and(|element| element.local_name() == &local_name!("use"))
+        }) {
+            return None;
+        }
+        let xml_source: String = node.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
+        let Some(color) = color else {
+            return Some(xml_source);
+        };
+        // Add the color attribute to the root start tag, as the clone path does with
+        // `set_attribute`. Only for an unprefixed root tag; anything else takes the clone path.
+        if !xml_source.starts_with("<svg") ||
+            !matches!(xml_source.as_bytes().get(4), Some(b' ' | b'>' | b'/'))
+        {
+            return None;
+        }
+        let value = color
+            .to_css_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;");
+        let mut with_color = String::with_capacity(xml_source.len() + value.len() + 9);
+        with_color.push_str("<svg color=\"");
+        with_color.push_str(&value);
+        with_color.push('"');
+        with_color.push_str(&xml_source[4..]);
+        Some(with_color)
+    }
+
+    /// Clone the subtree, inline `<use>` references into the clone, set the root's `color`
+    /// and serialize the clone.
+    fn serialize_clone(
+        &self,
+        cx: &mut JSContext,
+        color: Option<AbsoluteColor>,
+    ) -> Result<String, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -103,19 +175,11 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return Err(());
         }
 
         self.process_use_elements(cx, &cloned_node);
 
-        // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
-        // its root the element's CSS `color`.
-        let color = self
-            .upcast::<Element>()
-            .style_without_reflow()
-            .map(|style| style.get_inherited_text().color);
-        *self.serialized_color.borrow_mut() = color;
         if let (Some(color), Some(root)) = (color, cloned_node.downcast::<Element>()) {
             root.set_attribute(
                 cx,
@@ -124,18 +188,10 @@ impl SVGSVGElement {
             );
         }
 
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
-
-        let xml_source: String = xml_source.into();
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        let xml_source = cloned_node
+            .xml_serialize(TraversalScope::IncludeNode)
+            .map_err(|_| ())?;
+        Ok(xml_source.into())
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
