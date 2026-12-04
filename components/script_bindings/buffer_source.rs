@@ -370,6 +370,15 @@ where
         }
     }
 
+    /// The underlying ArrayBuffer or ArrayBufferView object (null if not initialized).
+    pub fn get_object(&self) -> *mut JSObject {
+        match &self.buffer_source {
+            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
+                buffer.get()
+            },
+        }
+    }
+
     pub fn is_initialized(&self) -> bool {
         match &self.buffer_source {
             BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
