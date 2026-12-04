@@ -2257,7 +2257,7 @@ impl CanvasState {
         imagedata: &ImageData,
         dx: i32,
         dy: i32,
-    ) {
+    ) -> ErrorResult {
         self.put_image_data_(
             no_gc,
             canvas_size,
@@ -2284,9 +2284,17 @@ impl CanvasState {
         dirty_y: i32,
         dirty_width: i32,
         dirty_height: i32,
-    ) {
+    ) -> ErrorResult {
+        // Step 1. Let buffer be imagedata's data attribute value's [[ViewedArrayBuffer]].
+        // Step 2. If IsDetachedBuffer(buffer) is true, then throw an "InvalidStateError".
+        if imagedata.has_detached_data(no_gc) {
+            return Err(Error::InvalidState(Some(
+                "The ImageData's buffer is detached".to_owned(),
+            )));
+        }
+
         if !self.is_paintable() {
-            return;
+            return Ok(());
         }
 
         // FIXME(nox): There are many arithmetic operations here that can
@@ -2294,14 +2302,8 @@ impl CanvasState {
 
         let imagedata_size = Size2D::new(imagedata.Width(), imagedata.Height());
         if imagedata_size.area() == 0 {
-            return;
+            return Ok(());
         }
-
-        // Step 1.
-        // Done later.
-
-        // Step 2.
-        // TODO: throw InvalidState if buffer is detached.
 
         // Steps 3-6.
         let (src_origin, src_size) = adjust_size_sign(
@@ -2310,7 +2312,7 @@ impl CanvasState {
         );
         let src_rect = match pixels::clip(src_origin, src_size.to_u32(), imagedata_size.to_u32()) {
             Some(rect) => rect,
-            None => return,
+            None => return Ok(()),
         };
         let (dst_origin, _) = adjust_size_sign(
             Point2D::new(dirty_x.saturating_add(dx), dirty_y.saturating_add(dy)),
@@ -2320,7 +2322,7 @@ impl CanvasState {
         // that would fall outside it.
         let dst_rect = match pixels::clip(dst_origin, src_rect.size, canvas_size) {
             Some(rect) => rect,
-            None => return,
+            None => return Ok(()),
         };
 
         // Step 7.
@@ -2333,6 +2335,7 @@ impl CanvasState {
             snapshot.to_shared(),
         ));
         servo_base::partii_prof::stop(servo_base::partii_prof::Counter::PutScript, prof);
+        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage>
