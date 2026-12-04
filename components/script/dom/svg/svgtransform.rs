@@ -255,7 +255,9 @@ pub(crate) fn matrix_value(init: &DOMMatrix2DInit) -> Fallible<TransformValue> {
     let m = dommatrix2dinit_to_matrix(init)?;
     let value = TransformValue::matrix([m.m11, m.m12, m.m21, m.m22, m.m31, m.m32]);
     if !value.is_finite() {
-        return Err(Error::Type(c"The matrix has a non-finite value.".to_owned()));
+        return Err(Error::Type(
+            c"The matrix has a non-finite value.".to_owned(),
+        ));
     }
     Ok(value)
 }
@@ -481,7 +483,10 @@ mod tests {
     fn whitespace_and_commas() {
         assert_eq!(TransformValue::parse_list("none ").unwrap().len(), 0);
         assert_eq!(TransformValue::parse_list("\t none \n").unwrap().len(), 0);
-        assert_eq!(TransformValue::parse_list(" translate(1) ").unwrap().len(), 1);
+        assert_eq!(
+            TransformValue::parse_list(" translate(1) ").unwrap().len(),
+            1
+        );
         assert!(TransformValue::parse_list("translate(1,)").is_none());
         assert!(TransformValue::parse_list("translate(1, )").is_none());
         assert!(TransformValue::parse_list("none translate(1)").is_none());
