@@ -6,9 +6,9 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::SVGTransformListBinding::SVGTransformListMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -240,7 +240,7 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
             &mut self.items.borrow_mut()[index as usize],
             Dom::from_ref(&*item),
         );
-        if *old != *item {
+        if !std::ptr::eq(&*old, &*item) {
             old.detach();
         }
         self.write_back(cx);

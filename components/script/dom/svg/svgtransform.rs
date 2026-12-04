@@ -14,6 +14,7 @@ use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::SVGTransformBinding::SVGTransformMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::dommatrix::DOMMatrix;
@@ -374,8 +375,8 @@ impl SVGTransformMethods<crate::DomTypeHolder> for SVGTransform {
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__angle>
-    fn Angle(&self) -> f32 {
-        self.value.get().angle
+    fn Angle(&self) -> Finite<f32> {
+        Finite::wrap(self.value.get().angle)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setMatrix>
@@ -391,28 +392,34 @@ impl SVGTransformMethods<crate::DomTypeHolder> for SVGTransform {
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setTranslate>
-    fn SetTranslate(&self, cx: &mut JSContext, tx: f32, ty: f32) -> ErrorResult {
-        self.change(cx, TransformValue::translate(tx, ty))
+    fn SetTranslate(&self, cx: &mut JSContext, tx: Finite<f32>, ty: Finite<f32>) -> ErrorResult {
+        self.change(cx, TransformValue::translate(*tx, *ty))
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setScale>
-    fn SetScale(&self, cx: &mut JSContext, sx: f32, sy: f32) -> ErrorResult {
-        self.change(cx, TransformValue::scale(sx, sy))
+    fn SetScale(&self, cx: &mut JSContext, sx: Finite<f32>, sy: Finite<f32>) -> ErrorResult {
+        self.change(cx, TransformValue::scale(*sx, *sy))
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setRotate>
-    fn SetRotate(&self, cx: &mut JSContext, angle: f32, cx_: f32, cy: f32) -> ErrorResult {
-        self.change(cx, TransformValue::rotate(angle, cx_, cy))
+    fn SetRotate(
+        &self,
+        cx: &mut JSContext,
+        angle: Finite<f32>,
+        cx_: Finite<f32>,
+        cy: Finite<f32>,
+    ) -> ErrorResult {
+        self.change(cx, TransformValue::rotate(*angle, *cx_, *cy))
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setSkewX>
-    fn SetSkewX(&self, cx: &mut JSContext, angle: f32) -> ErrorResult {
-        self.change(cx, TransformValue::skew_x(angle))
+    fn SetSkewX(&self, cx: &mut JSContext, angle: Finite<f32>) -> ErrorResult {
+        self.change(cx, TransformValue::skew_x(*angle))
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransform__setSkewY>
-    fn SetSkewY(&self, cx: &mut JSContext, angle: f32) -> ErrorResult {
-        self.change(cx, TransformValue::skew_y(angle))
+    fn SetSkewY(&self, cx: &mut JSContext, angle: Finite<f32>) -> ErrorResult {
+        self.change(cx, TransformValue::skew_y(*angle))
     }
 }
 
