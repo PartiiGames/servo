@@ -20,12 +20,17 @@ use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
+use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::dommatrix::DOMMatrix;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::iterators::ShadowIncluding;
@@ -34,6 +39,7 @@ use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svgtransform::{SVGTransform, TransformValue};
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -134,8 +140,8 @@ impl SVGSVGElement {
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
         for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
+            if let Some(element) = node.downcast::<Element>()
+                && element.local_name() == &local_name!("use")
             {
                 self.process_single_use_element(cx, element, root_node)
             }
@@ -185,7 +191,10 @@ impl SVGSVGElement {
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(
+        &self,
+        no_gc: &NoGC,
+    ) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
@@ -201,6 +210,32 @@ impl SVGSVGElement {
 
         *self.cached_serialized_data_url.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+}
+
+impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGMatrix>
+    fn CreateSVGMatrix(&self, cx: &mut JSContext) -> DomRoot<DOMMatrix> {
+        DOMMatrix::new(
+            cx,
+            &self.global(),
+            true,
+            euclid::default::Transform3D::identity(),
+        )
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransform>
+    fn CreateSVGTransform(&self, cx: &mut JSContext) -> DomRoot<SVGTransform> {
+        SVGTransform::new(cx, &self.owner_window(), TransformValue::identity())
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransformFromMatrix>
+    fn CreateSVGTransformFromMatrix(
+        &self,
+        cx: &mut JSContext,
+        matrix: &DOMMatrix2DInit,
+    ) -> Fallible<DomRoot<SVGTransform>> {
+        SVGTransform::from_matrix_init(cx, &self.owner_window(), matrix)
     }
 }
 
