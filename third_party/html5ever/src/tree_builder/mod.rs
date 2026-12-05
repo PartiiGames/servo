@@ -42,6 +42,20 @@ mod data;
 mod rules;
 mod types;
 
+// Partii (third_party/PARTII.md): trace_handles reads the RefCells with `try_borrow_unguarded`, which leaves the
+// borrow flag untouched. A GC trace hook may run on a SpiderMonkey parallel-marking helper thread together with
+// other markers; `borrow()` is a non-atomic write of the flag, and a lost update leaves the cell "mutably
+// borrowed", so the next borrow panics inside the GC (same as Servo's AttributeStorage, storage.rs).
+#[allow(unsafe_code)]
+fn gc_trace_read<T>(cell: &std::cell::RefCell<T>) -> &T {
+    // SAFETY: only called from trace_handles, which runs while the mutator (the parser) is stopped in a GC
+    // slice, so no `borrow_mut` is live and nothing writes the cell while the reference is used.
+    unsafe {
+        cell.try_borrow_unguarded()
+            .expect("tree builder cell is mutably borrowed during a GC trace")
+    }
+}
+
 /// Tree builder options, with an impl for Default.
 #[derive(Copy, Clone)]
 pub struct TreeBuilderOpts {
@@ -268,25 +282,25 @@ where
     /// internal state. This is intended to support garbage-collected DOMs.
     pub fn trace_handles(&self, tracer: &dyn Tracer<Handle = Handle>) {
         tracer.trace_handle(&self.doc_handle);
-        for e in &*self.open_elems.borrow() {
+        for e in gc_trace_read(&self.open_elems) {
             tracer.trace_handle(e);
         }
 
-        for e in &*self.active_formatting.borrow() {
+        for e in gc_trace_read(&self.active_formatting) {
             if let FormatEntry::Element(handle, _) = e {
                 tracer.trace_handle(handle);
             }
         }
 
-        if let Some(head_elem) = self.head_elem.borrow().as_ref() {
+        if let Some(head_elem) = gc_trace_read(&self.head_elem).as_ref() {
             tracer.trace_handle(head_elem);
         }
 
-        if let Some(form_elem) = self.form_elem.borrow().as_ref() {
+        if let Some(form_elem) = gc_trace_read(&self.form_elem).as_ref() {
             tracer.trace_handle(form_elem);
         }
 
-        if let Some(context_elem) = self.context_elem.borrow().as_ref() {
+        if let Some(context_elem) = gc_trace_read(&self.context_elem).as_ref() {
             tracer.trace_handle(context_elem);
         }
     }

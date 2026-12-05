@@ -1446,7 +1446,7 @@ impl WeakRangeVec {
     }
 
     fn push(&self, weak_range: WeakRef<Range>) {
-        self.cell.borrow_mut().push(weak_range);
+        self.cell.borrow_mut().push_pruned(weak_range);
     }
 
     fn remove(&self, range_to_remove: &Range) {
@@ -1458,9 +1458,10 @@ impl WeakRangeVec {
 
 #[expect(unsafe_code)]
 unsafe impl JSTraceable for WeakRangeVec {
-    unsafe fn trace(&self, _: *mut JSTracer) {
-        self.cell.borrow_mut().retain_alive()
-    }
+    // Nothing to trace (weak). Dead ranges are dropped by `push` (script thread), not here: a trace hook may run
+    // on a parallel-marking helper thread, and `borrow_mut` plus `WeakRef` checks there race on non-atomic state
+    // (see `MutableWeakRef`'s impl in bindings/weakref.rs).
+    unsafe fn trace(&self, _: *mut JSTracer) {}
 }
 
 impl Document {
