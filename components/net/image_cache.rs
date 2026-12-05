@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::{mem, thread_local};
@@ -33,6 +34,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::{PipelineId, WebViewId};
 use servo_base::threadpool::ThreadPool;
 use servo_url::{ImmutableOrigin, ServoUrl};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
@@ -66,6 +68,13 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
 /// test uses very large values for viewBox. Hence, we just clamp the maximum
 /// width/height of the pixmap allocated for rasterization.
 const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
+
+/// Partii: inline `<svg>` sources no element uses any more are kept for reuse (the same source
+/// again is the same key and needs no new parse), at most this many of them, oldest evicted first.
+/// Sources in use are bounded by the live `<svg>` elements: each holds at most one.
+pub const MAX_UNUSED_SVG_SOURCES: usize = 16;
+/// Partii: and at most this many bytes of unused sources (their parsed trees go with them).
+pub const MAX_UNUSED_SVG_SOURCE_BYTES: usize = 8 << 20;
 
 //
 // TODO(gw): Remaining work on image cache:
@@ -534,9 +543,29 @@ impl SvgRasterizationTaskStore {
     }
 }
 
+/// Partii: an inline `<svg>` source handed over by script (`ImageCache::add_svg_source`).
+#[derive(MallocSizeOf)]
+struct SvgSource {
+    /// The source itself: a key is reused only for exactly these bytes.
+    #[conditional_malloc_size_of]
+    bytes: Arc<Vec<u8>>,
+    /// The load (and vector image) id of its parse.
+    id: PendingImageId,
+    /// How many elements use it (`add_svg_source` minus `release_svg_source`).
+    users: usize,
+}
+
 /// ## Image cache implementation.
 #[derive(MallocSizeOf)]
 struct ImageCacheStore {
+    /// Partii: inline `<svg>` sources by key, with the ids of their loads.
+    svg_sources: HashMap<ImageKey, SvgSource>,
+    svg_source_ids: FxHashMap<PendingImageId, ImageKey>,
+    /// Partii: the keys of `svg_sources` no element uses, oldest first, and their total bytes;
+    /// trimmed to `MAX_UNUSED_SVG_SOURCES` / `MAX_UNUSED_SVG_SOURCE_BYTES`.
+    unused_svg_sources: VecDeque<ImageKey>,
+    unused_svg_source_bytes: usize,
+
     /// Images that are loading over network, or decoding.
     pending_loads: AllPendingLoads,
 
@@ -813,6 +842,52 @@ impl ImageCacheStore {
         }
     }
 
+    /// Partii: whether `id` is the parse of an inline `<svg>` source. Its data lives as long as
+    /// the source (`release_svg_source`, `evict_svg_source`), not as long as one element's mapping.
+    fn is_svg_source(&self, id: &PendingImageId) -> bool {
+        self.svg_source_ids.contains_key(id)
+    }
+
+    /// Partii: drop an inline `<svg>` source and everything made from it: its load, its parsed
+    /// tree, its rasterizations.
+    fn evict_svg_source(&mut self, key: &ImageKey) {
+        let Some(source) = self.svg_sources.remove(key) else {
+            return;
+        };
+        self.svg_source_ids.remove(&source.id);
+        if let Some(position) = self.unused_svg_sources.iter().position(|k| k == key) {
+            self.unused_svg_sources.remove(position);
+            self.unused_svg_source_bytes -= source.bytes.len();
+        }
+        if self.pending_loads.loads.contains_key(&source.id) {
+            self.pending_loads.remove(&source.id);
+        }
+        self.remove_loaded_image(&key.0, &key.1, &key.2);
+        self.vector_images.remove(&source.id);
+        let sizes: Vec<_> = self
+            .rasterized_vector_images
+            .keys()
+            .filter(|(id, _)| *id == source.id)
+            .cloned()
+            .collect();
+        for (id, size) in sizes {
+            self.remove_rasterized_vector_image(&id, &size);
+        }
+        self.svg_rasterization_task_store.remove_all_for_id(source.id);
+    }
+
+    /// Partii: evict the oldest unused inline `<svg>` sources beyond the bounds.
+    fn trim_unused_svg_sources(&mut self) {
+        while self.unused_svg_sources.len() > MAX_UNUSED_SVG_SOURCES ||
+            self.unused_svg_source_bytes > MAX_UNUSED_SVG_SOURCE_BYTES
+        {
+            let Some(key) = self.unused_svg_sources.front().cloned() else {
+                break;
+            };
+            self.evict_svg_source(&key);
+        }
+    }
+
     /// Return a completed image if it exists, or None if there is no complete load
     /// or the complete load is not fully decoded or is unavailable.
     fn get_completed_image_if_available(
@@ -907,6 +982,10 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 webview_id,
                 key_cache: KeyCache::new(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+                svg_sources: HashMap::new(),
+                svg_source_ids: FxHashMap::default(),
+                unused_svg_sources: VecDeque::new(),
+                unused_svg_source_bytes: 0,
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
@@ -1120,7 +1199,8 @@ impl ImageCache for ImageCacheImpl {
         if let Some(svg_id) = svg_id &&
             let Some(old_mapped_image_id) =
                 self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
+            old_mapped_image_id != image_id &&
+            !store.is_svg_source(&old_mapped_image_id)
         {
             store.vector_images.remove(&old_mapped_image_id);
             store
@@ -1248,9 +1328,51 @@ impl ImageCache for ImageCacheImpl {
         store.remove_loaded_image(url, origin, cors_setting);
     }
 
+    fn add_svg_source(&self, origin: ImmutableOrigin, source: Vec<u8>) -> ServoUrl {
+        let digest = Sha256::digest(&source);
+        let mut hex = String::with_capacity(64);
+        for byte in digest.iter() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        self.add_svg_source_under(origin, source, &hex)
+    }
+
+    fn release_svg_source(&self, url: &ServoUrl, origin: &ImmutableOrigin) {
+        let mut store = self.store.lock();
+        let key = (url.clone(), origin.clone(), None);
+        let Some(source) = store.svg_sources.get_mut(&key) else {
+            return;
+        };
+        if source.users == 0 {
+            return;
+        }
+        source.users -= 1;
+        if source.users == 0 {
+            let length = source.bytes.len();
+            store.unused_svg_sources.push_back(key);
+            store.unused_svg_source_bytes += length;
+            store.trim_unused_svg_sources();
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    fn add_svg_source_with_digest(
+        &self,
+        origin: ImmutableOrigin,
+        source: Vec<u8>,
+        digest: &str,
+    ) -> ServoUrl {
+        self.add_svg_source_under(origin, source, digest)
+    }
+
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
         let mut store = self.store.lock();
         if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
+            // Partii: an inline `<svg>` source's parse can be shared by several elements; it goes
+            // with the source (`release_svg_source`), not with one element's mapping.
+            if store.is_svg_source(&mapped_image_id) {
+                return;
+            }
             store.pending_loads.remove(&mapped_image_id);
             store.vector_images.remove(&mapped_image_id);
             let images_to_remove = store
@@ -1451,6 +1573,10 @@ impl ImageCacheStore {
         self.svg_rasterization_task_store = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
+        self.svg_sources = Default::default();
+        self.svg_source_ids = Default::default();
+        self.unused_svg_sources = Default::default();
+        self.unused_svg_source_bytes = 0;
 
         let _ = self.broken_image_icon_image.take();
     }
@@ -1463,6 +1589,95 @@ impl Drop for ImageCacheStore {
 }
 
 impl ImageCacheImpl {
+    /// Partii: `add_svg_source` with the source's digest (hex). The key is `partii-svg:<digest>`;
+    /// it is reused only for exactly the same bytes (length, then bytes, compared). Another source
+    /// under that key (a collision) gets the next free `partii-svg:<digest>~<n>` instead.
+    fn add_svg_source_under(&self, origin: ImmutableOrigin, source: Vec<u8>, digest: &str) -> ServoUrl {
+        let mut store = self.store.lock();
+        let mut attempt = 0u32;
+        let (url, key) = loop {
+            let spelled = if attempt == 0 {
+                format!("partii-svg:{digest}")
+            } else {
+                format!("partii-svg:{digest}~{attempt}")
+            };
+            let url = ServoUrl::parse(&spelled).expect("a partii-svg: key is always a valid URL");
+            let key = (url.clone(), origin.clone(), None);
+            let same = match store.svg_sources.get(&key) {
+                None => break (url, key),
+                Some(existing) => {
+                    existing.bytes.len() == source.len() && existing.bytes.as_slice() == source.as_slice()
+                },
+            };
+            if !same {
+                attempt += 1;
+                continue;
+            }
+            let Some(existing) = store.svg_sources.get_mut(&key) else {
+                unreachable!("looked up just above");
+            };
+            existing.users += 1;
+            if existing.users == 1 {
+                let length = existing.bytes.len();
+                if let Some(position) = store.unused_svg_sources.iter().position(|k| *k == key) {
+                    store.unused_svg_sources.remove(position);
+                    store.unused_svg_source_bytes -= length;
+                }
+            }
+            return url;
+        };
+
+        // Anything left under this key from before (a lookup of an evicted key, which is
+        // then never fetched successfully) goes first, so the new load starts clean.
+        store.remove_loaded_image(&key.0, &key.1, &key.2);
+        let stale = store.pending_loads.url_to_load_key.get(&key).copied();
+        if let Some(stale) = stale {
+            store.pending_loads.remove(&stale);
+        }
+        let id = match store.pending_loads.get_cached(url.clone(), origin, None) {
+            CacheResult::Miss(Some((id, pending_load))) => {
+                // As a fetch of a same-origin `data:` URL would leave it: loaded, its own final
+                // URL, CORS-safe. `result` set means a lookup sees it as pending, never as ready
+                // for a request (it is never fetched).
+                pending_load.result = Some(Ok(()));
+                pending_load.final_url = Some(url.clone());
+                pending_load.cors_status = CorsStatus::Safe;
+                pending_load.bytes = ImageBytes::Complete(Arc::new(vec![]));
+                id
+            },
+            CacheResult::Hit(..) | CacheResult::Miss(None) => {
+                unreachable!("the key was cleared just above")
+            },
+        };
+        let source = Arc::new(source);
+        let bytes_for_parse = source.clone();
+        store.svg_sources.insert(
+            key.clone(),
+            SvgSource {
+                bytes: source,
+                id,
+                users: 1,
+            },
+        );
+        store.svg_source_ids.insert(id, key);
+        drop(store);
+
+        let local_store = self.store.clone();
+        let usvg_options = self.usvg_options.clone();
+        self.thread_pool.spawn(move || {
+            let image = parse_svg_document_in_memory(&bytes_for_parse, usvg_options)
+                .ok()
+                .map(|svg_tree| {
+                    DecodedImage::Vector(VectorImageData {
+                        svg_tree: Arc::new(svg_tree),
+                        cors_status: CorsStatus::Safe,
+                    })
+                });
+            local_store.lock().handle_decoder(DecoderMsg { key: id, image });
+        });
+        url
+    }
+
     /// Require self.store.lock() before calling.
     fn add_listener_with_store(&self, store: &mut ImageCacheStore, listener: ImageLoadListener) {
         let id = listener.id;

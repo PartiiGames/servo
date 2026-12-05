@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use atomic_refcell::AtomicRefCell;
-use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -46,9 +45,10 @@ pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
     uuid: Uuid,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // The key of the XML source of the subtree rooted at this SVG element in the image cache
+    // (Partii: a short `partii-svg:` URL named after the source, see `serialize_and_cache_subtree`;
+    // it was a base64 `data:` URL of the whole source). This is cached to avoid recomputation on
+    // each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
     /// Partii: the element's CSS `color` when it was serialized; the serialized root carries
@@ -89,6 +89,15 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        // Partii: serialized again without an invalidation (its `color` changed): the image cache
+        // source of the previous serialization is released first.
+        if let Some(Ok(previous)) = self.cached_serialized_data_url.borrow_mut().take() {
+            let owner_window = self.owner_window();
+            owner_window
+                .image_cache()
+                .release_svg_source(&previous, owner_window.origin().immutable());
+        }
+
         // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
         // its root the element's CSS `color`.
         let color = self
@@ -106,12 +115,16 @@ impl SVGSVGElement {
             return;
         };
 
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        // Partii (MotionMark step 2b): the source goes to the image cache as bytes, instead of a
+        // base64 `data:` URL of the whole source that was then parsed as a URL, hashed as a cache
+        // key, fetched and base64-decoded again. The cache names it (`partii-svg:<SHA-256>`):
+        // like the `data:` URL, the same source is the same key and a changed one a new key.
+        let owner_window = self.owner_window();
+        let origin = owner_window.origin().immutable().clone();
+        let url = owner_window
+            .image_cache()
+            .add_svg_source(origin, xml_source.into_bytes());
+        *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
     }
 
     /// Serialize the live subtree when it needs no rewriting: no `<use>` to inline and no
@@ -263,11 +276,9 @@ impl SVGSVGElement {
             .evict_rasterized_image(&self.uuid);
         if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
             owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+            owner_window
+                .image_cache()
+                .release_svg_source(url, owner_window.origin().immutable());
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
