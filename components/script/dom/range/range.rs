@@ -1434,7 +1434,10 @@ impl WeakRangeVec {
     }
 
     pub(crate) fn for_each(&self, no_gc: &NoGC, mut callback: impl FnMut(&Range)) {
-        for weak_range in self.cell.safe_borrow_mut(no_gc).iter() {
+        let mut ranges = self.cell.safe_borrow_mut(no_gc);
+        // Drop dead ranges here (script thread, already O(n)), so they don't wait for the next push.
+        ranges.retain_alive();
+        for weak_range in ranges.iter() {
             if let Some(range) = weak_range.unrooted(no_gc) {
                 callback(&range);
             }

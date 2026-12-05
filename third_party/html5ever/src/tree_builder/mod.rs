@@ -281,6 +281,8 @@ where
     /// Call the `Tracer`'s `trace_handle` method on every `Handle` in the tree builder's
     /// internal state. This is intended to support garbage-collected DOMs.
     pub fn trace_handles(&self, tracer: &dyn Tracer<Handle = Handle>) {
+        // Partii patch (third_party/PARTII.md): every RefCell read here goes through gc_trace_read, never
+        // borrow()/borrow_mut(); keep it so on an upgrade (a new cell traced here needs gc_trace_read too).
         tracer.trace_handle(&self.doc_handle);
         for e in gc_trace_read(&self.open_elems) {
             tracer.trace_handle(e);

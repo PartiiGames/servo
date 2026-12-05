@@ -77,4 +77,12 @@ Patches on top of webrender 0.70.0:
   (`gc_trace_read`, src/tree_builder/mod.rs) instead of `borrow()`. The parser's trace hook can run on a
   SpiderMonkey parallel-marking helper thread together with other markers; `borrow()` writes the non-atomic borrow
   flag and a lost update leaves the cell "mutably borrowed" (the AttributeStorage panic, stream/attr-gc-trace).
-  Otherwise unchanged from the published crates.
+  Otherwise unchanged from the published crates (the vendoring commit cc7897018 is the unchanged copy, so
+  `git diff cc7897018 -- third_party/html5ever third_party/xml5ever` is the whole patch).
+- Patched sites: html5ever src/tree_builder/mod.rs `gc_trace_read` and `TreeBuilder::trace_handles` (open_elems,
+  active_formatting, head_elem, form_elem, context_elem); xml5ever src/tree_builder/mod.rs `gc_trace_read` and
+  `XmlTreeBuilder::trace_handles` (open_elems, curr_elem). Each carries a "Partii patch" comment.
+- On an upgrade (Servo bumps html5ever/xml5ever): copy the new release over these dirs, reapply the patch, then
+  check that `trace_handles` (and anything else reached from script_bindings/trace.rs's TreeBuilder/XmlTokenizer
+  CustomTraceable impls) reads no RefCell/Cell with borrow(), borrow_mut(), take() or replace(); bump the versions
+  in Cargo.toml's [patch.crates-io] comment and here. If upstream adopts unguarded reads, drop the vendoring.
