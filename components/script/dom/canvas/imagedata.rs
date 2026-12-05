@@ -10,7 +10,7 @@ use euclid::default::{Rect, Size2D};
 use js::context::{JSContext, NoGC};
 use js::gc::CustomAutoRooterGuard;
 use js::jsapi::JSObject;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, MutableHandleObject};
 use js::typedarray::{ClampedU8, HeapUint8ClampedArray, TypedArray, Uint8ClampedArray};
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
@@ -157,6 +157,12 @@ impl ImageData {
 
     pub(crate) fn is_detached(&self, cx: &mut JSContext) -> bool {
         self.data.is_detached_buffer(cx)
+    }
+
+    /// True if the data array no longer covers width × height pixels, which happens when
+    /// its ArrayBuffer was detached (transferred).
+    pub(crate) fn has_detached_data(&self, no_gc: &NoGC) -> bool {
+        self.as_slice(no_gc).len() as u64 != 4 * self.width as u64 * self.height as u64
     }
 
     pub(crate) fn get_size(&self) -> Size2D<u32> {
@@ -351,8 +357,10 @@ impl ImageDataMethods<crate::DomTypeHolder> for ImageData {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-imagedata-data>
-    fn GetData(&self) -> Fallible<RootedTraceableBox<HeapUint8ClampedArray>> {
-        self.data.get_typed_array().map_err(|_| Error::JSFailed)
+    fn Data(&self, mut return_value: MutableHandleObject) {
+        // Always the same Uint8ClampedArray, set once at initialization (also when its
+        // buffer is later detached), so this is a plain handle copy.
+        return_value.set(self.data.get_object())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-imagedata-pixelformat>

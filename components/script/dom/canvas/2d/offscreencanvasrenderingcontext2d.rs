@@ -558,7 +558,7 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
-    fn PutImageData(&self, no_gc: &NoGC, imagedata: &ImageData, dx: i32, dy: i32) {
+    fn PutImageData(&self, no_gc: &NoGC, imagedata: &ImageData, dx: i32, dy: i32) -> ErrorResult {
         self.context.PutImageData(no_gc, imagedata, dx, dy)
     }
 
@@ -573,7 +573,7 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         dirty_y: i32,
         dirty_width: i32,
         dirty_height: i32,
-    ) {
+    ) -> ErrorResult {
         self.context.PutImageData_(
             no_gc,
             imagedata,

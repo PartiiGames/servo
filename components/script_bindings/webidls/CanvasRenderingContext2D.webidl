@@ -195,7 +195,9 @@ interface mixin CanvasImageData {
   [Throws]
   ImageData getImageData([EnforceRange] long sx, [EnforceRange] long sy,
                          [EnforceRange] long sw, [EnforceRange] long sh);
+  [Throws]
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy);
+  [Throws]
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy,
                          [EnforceRange] long dirtyX, [EnforceRange] long dirtyY,
                          [EnforceRange] long dirtyWidth, [EnforceRange] long dirtyHeight);
@@ -313,7 +315,10 @@ interface ImageData {
 
   readonly attribute unsigned long width;
   readonly attribute unsigned long height;
-  [Throws] readonly attribute ImageDataArray data;
+  // The spec type is ImageDataArray. The attribute always returns the same
+  // Uint8ClampedArray, so we declare it as a constant object: the getter is then an
+  // allocation-free handle copy, and the JIT may hoist it out of pixel loops.
+  [Constant] readonly attribute object data;
   readonly attribute ImageDataPixelFormat pixelFormat;
   readonly attribute PredefinedColorSpace colorSpace;
 };

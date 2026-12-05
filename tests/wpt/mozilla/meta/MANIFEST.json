@@ -8264,6 +8264,19 @@
      ]
     ],
     "svg": {
+     "svg-current-color.html": [
+      "7a2ea5adc5f9a0576a3266d336241e588669fbcf",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-current-color-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
      "svg-redraw-defs-stop-color.html": [
       "c1bf847e6f2edcb417b6201f974b29a1c99d44c6",
       [
@@ -11342,6 +11355,10 @@
      []
     ],
     "svg": {
+     "svg-current-color-ref.html": [
+      "44d9db97d63cc3071f871053993b77a4f0bec0b2",
+      []
+     ],
      "svg-redraw-ref.html": [
       "ab4f51b3e0e01e88b14f14d8b5002e94a0bb32fe",
       []
@@ -13992,6 +14009,13 @@
     "canvas": {
      "fill-and-stroke-getters-setters.html": [
       "aec8c864348eda3870440994cd8d2816d0d1a9d9",
+      [
+       null,
+       {}
+      ]
+     ],
+     "imagedata-data-identity.html": [
+      "930e3335c8ce472cb9a304b8aeaca909d2f50d53",
       [
        null,
        {}
