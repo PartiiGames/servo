@@ -787,3 +787,70 @@ fn test_svg_not_rasterize_zero_size() {
             .is_none()
     );
 }
+
+/// Partii: `add_svg_source` (an inline `<svg>`'s serialized source, no fetch): pending, never
+/// ready for a request, then available as a vector image at its natural size, and adding the same
+/// key again changes nothing.
+#[test]
+fn test_add_svg_source() {
+    let (cache, key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("partii-svg:0123456789abcdef-91").unwrap();
+    let origin = mock_origin();
+
+    cache.add_svg_source(url.clone(), origin.clone(), svg_image_bytes());
+    let mut tries = 0;
+    let vec_img = loop {
+        handle_pending_key_requests(&cache, &key_receiver);
+        match cache.get_cached_image_status(url.clone(), origin.clone(), None) {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image: net_traits::image_cache::Image::Vector(vec_img),
+                ..
+            }) => break vec_img,
+            ImageCacheResult::Pending(_) => {},
+            ImageCacheResult::ReadyForRequest(_) => panic!("an SVG source is never fetched"),
+            _ => panic!("Expected Pending, then a vector image"),
+        }
+        tries += 1;
+        assert!(tries < 500, "the SVG source was never parsed");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!((vec_img.metadata.width, vec_img.metadata.height), (100, 100));
+
+    cache.add_svg_source(url.clone(), origin.clone(), b"not svg".to_vec());
+    assert!(matches!(
+        cache.get_cached_image_status(url, origin, None),
+        ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. })
+    ));
+}
+
+/// Partii: an SVG source that doesn't parse completes as a failed load, and evicting a key also
+/// drops its load while it is still pending.
+#[test]
+fn test_add_svg_source_failure_and_eviction() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let origin = mock_origin();
+
+    let bad = ServoUrl::parse("partii-svg:bad-7").unwrap();
+    cache.add_svg_source(bad.clone(), origin.clone(), b"not svg".to_vec());
+    let mut tries = 0;
+    while !matches!(
+        cache.get_cached_image_status(bad.clone(), origin.clone(), None),
+        ImageCacheResult::FailedToLoadOrDecode
+    ) {
+        tries += 1;
+        assert!(tries < 500, "the failed parse never completed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let gone = ServoUrl::parse("partii-svg:gone-91").unwrap();
+    cache.add_svg_source(gone.clone(), origin.clone(), svg_image_bytes());
+    cache.evict_completed_image(&gone, &origin, &None);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        matches!(
+            cache.get_cached_image_status(gone, origin, None),
+            ImageCacheResult::ReadyForRequest(_)
+        ),
+        "an evicted key is unknown again, whether its parse had finished or not"
+    );
+}

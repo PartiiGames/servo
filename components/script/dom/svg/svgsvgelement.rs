@@ -2,8 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
+
 use atomic_refcell::AtomicRefCell;
-use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -46,9 +48,10 @@ pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
     uuid: Uuid,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // The key of the XML source of the subtree rooted at this SVG element in the image cache
+    // (Partii: a short `partii-svg:` URL named after the source, see `serialize_and_cache_subtree`;
+    // it was a base64 `data:` URL of the whole source). This is cached to avoid recomputation on
+    // each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
     /// Partii: the element's CSS `color` when it was serialized; the serialized root carries
@@ -106,11 +109,26 @@ impl SVGSVGElement {
             return;
         };
 
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+        // Partii (MotionMark step 2b): the source goes to the image cache as bytes under a short
+        // key, instead of a base64 `data:` URL of the whole source that was then parsed as a URL,
+        // hashed as a cache key, fetched and base64-decoded again. Like the `data:` URL, the key
+        // follows the source: the same source (another element, or this one again) is the same
+        // key, a changed one a new key. A 64-bit hash with this process's random keys, plus the
+        // length.
+        static KEYS: OnceLock<RandomState> = OnceLock::new();
+        let hash = KEYS.get_or_init(RandomState::new).hash_one(xml_source.as_bytes());
+        let key = format!("partii-svg:{hash:016x}-{}", xml_source.len());
+        match ServoUrl::parse(&key) {
+            Ok(url) => {
+                let owner_window = self.owner_window();
+                owner_window.image_cache().add_svg_source(
+                    url.clone(),
+                    owner_window.origin().immutable().clone(),
+                    xml_source.into_bytes(),
+                );
+                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
+            },
+            Err(error) => error!("Unable to parse the serialized SVG key {key}: {error}"),
         };
     }
 

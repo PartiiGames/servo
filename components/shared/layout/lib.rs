@@ -158,7 +158,8 @@ pub struct HTMLCanvasData {
 }
 
 pub struct SVGElementData<'dom> {
-    /// The SVG's XML source represented as a base64 encoded `data:` url.
+    /// The image cache key of the SVG's serialized XML source (Partii: a `partii-svg:` URL whose
+    /// source was handed to the image cache directly; it was a base64 `data:` URL of the source).
     pub source: Option<Result<ServoUrl, ()>>,
     /// Partii: the CSS `color` the source was serialized with (`currentColor` inside the SVG).
     pub serialized_color: Option<style::color::AbsoluteColor>,

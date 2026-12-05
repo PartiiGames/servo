@@ -254,7 +254,16 @@ pub trait ImageCache: Sync + Send {
     /// Removes the rasterized image from the image_cache, identified by the id of the SVG
     fn evict_rasterized_image(&self, svg_id: &Uuid);
 
-    /// Removes the completed image from the image_cache, identified by url, origin, and cors
+    /// Partii: an inline `<svg>`'s serialized source, handed straight to the cache under `url` (a
+    /// short internal key, never fetched) instead of a `data:` URL that is base64-encoded, parsed as
+    /// a URL, fetched and decoded again. It is parsed on the decoder pool, as a fetched SVG is, and
+    /// then found by `url` like any other image (pending until parsed). Nothing happens when `url`
+    /// is already known.
+    fn add_svg_source(&self, url: ServoUrl, origin: ImmutableOrigin, source: Vec<u8>);
+
+    /// Removes the completed image from the image_cache, identified by url, origin, and cors.
+    /// Partii: a load of that key still pending (an SVG source still being parsed) goes too, so it
+    /// is not completed into the cache after its element dropped it.
     fn evict_completed_image(
         &self,
         url: &ServoUrl,

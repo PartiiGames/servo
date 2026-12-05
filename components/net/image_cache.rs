@@ -1246,6 +1246,52 @@ impl ImageCache for ImageCacheImpl {
     ) {
         let mut store = self.store.lock();
         store.remove_loaded_image(url, origin, cors_setting);
+        let pending = store
+            .pending_loads
+            .url_to_load_key
+            .get(&(url.clone(), origin.clone(), *cors_setting))
+            .copied();
+        if let Some(key) = pending {
+            store.pending_loads.remove(&key);
+        }
+    }
+
+    fn add_svg_source(&self, url: ServoUrl, origin: ImmutableOrigin, source: Vec<u8>) {
+        let key = {
+            let mut store = self.store.lock();
+            if store
+                .completed_loads
+                .contains_key(&(url.clone(), origin.clone(), None))
+            {
+                return;
+            }
+            match store.pending_loads.get_cached(url.clone(), origin, None) {
+                CacheResult::Miss(Some((key, pending_load))) => {
+                    // As a fetch of a same-origin `data:` URL would leave it: loaded, its own final
+                    // URL, CORS-safe. `result` set means a lookup sees it as pending, never as
+                    // ready for a request (it is never fetched).
+                    pending_load.result = Some(Ok(()));
+                    pending_load.final_url = Some(url);
+                    pending_load.cors_status = CorsStatus::Safe;
+                    pending_load.bytes = ImageBytes::Complete(Arc::new(vec![]));
+                    key
+                },
+                CacheResult::Hit(..) | CacheResult::Miss(None) => return,
+            }
+        };
+        let local_store = self.store.clone();
+        let usvg_options = self.usvg_options.clone();
+        self.thread_pool.spawn(move || {
+            let image = parse_svg_document_in_memory(&source, usvg_options)
+                .ok()
+                .map(|svg_tree| {
+                    DecodedImage::Vector(VectorImageData {
+                        svg_tree: Arc::new(svg_tree),
+                        cors_status: CorsStatus::Safe,
+                    })
+                });
+            local_store.lock().handle_decoder(DecoderMsg { key, image });
+        });
     }
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
