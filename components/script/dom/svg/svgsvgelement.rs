@@ -2,9 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
-
 use atomic_refcell::AtomicRefCell;
 use cssparser::Parser;
 use dom_struct::dom_struct;
@@ -92,6 +89,15 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        // Partii: serialized again without an invalidation (its `color` changed): the image cache
+        // source of the previous serialization is released first.
+        if let Some(Ok(previous)) = self.cached_serialized_data_url.borrow_mut().take() {
+            let owner_window = self.owner_window();
+            owner_window
+                .image_cache()
+                .release_svg_source(&previous, owner_window.origin().immutable());
+        }
+
         // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
         // its root the element's CSS `color`.
         let color = self
@@ -109,27 +115,16 @@ impl SVGSVGElement {
             return;
         };
 
-        // Partii (MotionMark step 2b): the source goes to the image cache as bytes under a short
-        // key, instead of a base64 `data:` URL of the whole source that was then parsed as a URL,
-        // hashed as a cache key, fetched and base64-decoded again. Like the `data:` URL, the key
-        // follows the source: the same source (another element, or this one again) is the same
-        // key, a changed one a new key. A 64-bit hash with this process's random keys, plus the
-        // length.
-        static KEYS: OnceLock<RandomState> = OnceLock::new();
-        let hash = KEYS.get_or_init(RandomState::new).hash_one(xml_source.as_bytes());
-        let key = format!("partii-svg:{hash:016x}-{}", xml_source.len());
-        match ServoUrl::parse(&key) {
-            Ok(url) => {
-                let owner_window = self.owner_window();
-                owner_window.image_cache().add_svg_source(
-                    url.clone(),
-                    owner_window.origin().immutable().clone(),
-                    xml_source.into_bytes(),
-                );
-                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
-            },
-            Err(error) => error!("Unable to parse the serialized SVG key {key}: {error}"),
-        };
+        // Partii (MotionMark step 2b): the source goes to the image cache as bytes, instead of a
+        // base64 `data:` URL of the whole source that was then parsed as a URL, hashed as a cache
+        // key, fetched and base64-decoded again. The cache names it (`partii-svg:<SHA-256>`):
+        // like the `data:` URL, the same source is the same key and a changed one a new key.
+        let owner_window = self.owner_window();
+        let origin = owner_window.origin().immutable().clone();
+        let url = owner_window
+            .image_cache()
+            .add_svg_source(origin, xml_source.into_bytes());
+        *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
     }
 
     /// Serialize the live subtree when it needs no rewriting: no `<use>` to inline and no
@@ -281,11 +276,9 @@ impl SVGSVGElement {
             .evict_rasterized_image(&self.uuid);
         if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
             owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+            owner_window
+                .image_cache()
+                .release_svg_source(url, owner_window.origin().immutable());
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;

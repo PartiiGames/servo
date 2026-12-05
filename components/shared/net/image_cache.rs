@@ -254,16 +254,30 @@ pub trait ImageCache: Sync + Send {
     /// Removes the rasterized image from the image_cache, identified by the id of the SVG
     fn evict_rasterized_image(&self, svg_id: &Uuid);
 
-    /// Partii: an inline `<svg>`'s serialized source, handed straight to the cache under `url` (a
-    /// short internal key, never fetched) instead of a `data:` URL that is base64-encoded, parsed as
-    /// a URL, fetched and decoded again. It is parsed on the decoder pool, as a fetched SVG is, and
-    /// then found by `url` like any other image (pending until parsed). Nothing happens when `url`
-    /// is already known.
-    fn add_svg_source(&self, url: ServoUrl, origin: ImmutableOrigin, source: Vec<u8>);
+    /// Partii: an inline `<svg>`'s serialized source, handed straight to the cache instead of a
+    /// `data:` URL that is base64-encoded, parsed as a URL, fetched and decoded again. Returns its
+    /// key, a short `partii-svg:<SHA-256 of the source>` URL that is never fetched: look the image
+    /// up by it like any other (pending until parsed on the decoder pool, then available). The same
+    /// bytes give the same key and share one parse; a key is reused only after comparing length and
+    /// bytes, and a different source under a taken key (a collision) gets another key. Every call
+    /// counts one user of the source until `release_svg_source`.
+    fn add_svg_source(&self, origin: ImmutableOrigin, source: Vec<u8>) -> ServoUrl;
 
-    /// Removes the completed image from the image_cache, identified by url, origin, and cors.
-    /// Partii: a load of that key still pending (an SVG source still being parsed) goes too, so it
-    /// is not completed into the cache after its element dropped it.
+    /// Partii: one user of an `add_svg_source` key is done with it. A source with no users is kept
+    /// for reuse among the newest `MAX_UNUSED_SVG_SOURCES` unused ones (and their byte bound), then
+    /// evicted with its parse and rasterizations.
+    fn release_svg_source(&self, url: &ServoUrl, origin: &ImmutableOrigin);
+
+    #[cfg(feature = "test-util")]
+    /// `add_svg_source` with a given digest in place of the SHA-256, to force key collisions.
+    fn add_svg_source_with_digest(
+        &self,
+        origin: ImmutableOrigin,
+        source: Vec<u8>,
+        digest: &str,
+    ) -> ServoUrl;
+
+    /// Removes the completed image from the image_cache, identified by url, origin, and cors
     fn evict_completed_image(
         &self,
         url: &ServoUrl,

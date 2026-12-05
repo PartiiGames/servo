@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use malloc_size_of_derive::MallocSizeOf;
-use net::image_cache::ImageCacheFactoryImpl;
+use net::image_cache::{
+    ImageCacheFactoryImpl, MAX_UNUSED_SVG_SOURCE_BYTES, MAX_UNUSED_SVG_SOURCES,
+};
 use net_traits::image_cache::{
     FontResolver, ImageCache, ImageCacheFactory, ImageCacheResponseMessage, ImageCacheResult,
     ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
@@ -788,69 +790,147 @@ fn test_svg_not_rasterize_zero_size() {
     );
 }
 
-/// Partii: `add_svg_source` (an inline `<svg>`'s serialized source, no fetch): pending, never
-/// ready for a request, then available as a vector image at its natural size, and adding the same
-/// key again changes nothing.
+fn svg_of_size(size: u32) -> Vec<u8> {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}"><rect width="1" height="1"/></svg>"#)
+        .into_bytes()
+}
+
+/// Waits for an SVG source's parse: the vector image, or `None` for a failed parse. Panics if
+/// the key is ever ready for a request (an SVG source is never fetched) or nothing happens.
+fn wait_for_svg_source(
+    cache: &Arc<dyn ImageCache>,
+    key_receiver: &Receiver<PipelineId>,
+    url: &ServoUrl,
+) -> Option<net_traits::image_cache::VectorImage> {
+    for _ in 0..500 {
+        handle_pending_key_requests(cache, key_receiver);
+        match cache.get_cached_image_status(url.clone(), mock_origin(), None) {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image: net_traits::image_cache::Image::Vector(vector_image),
+                ..
+            }) => return Some(vector_image),
+            ImageCacheResult::FailedToLoadOrDecode => return None,
+            ImageCacheResult::Pending(_) => {},
+            ImageCacheResult::ReadyForRequest(_) => panic!("an SVG source is never fetched"),
+            ImageCacheResult::Available(_) => panic!("expected a vector image"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the SVG source was never parsed");
+}
+
+fn is_unknown(cache: &Arc<dyn ImageCache>, url: &ServoUrl) -> bool {
+    matches!(
+        cache.get_cached_image_status(url.clone(), mock_origin(), None),
+        ImageCacheResult::ReadyForRequest(_)
+    )
+}
+
+/// Partii: `add_svg_source` (an inline `<svg>`'s serialized source, no fetch): keyed by the
+/// SHA-256 of the bytes, pending and then a vector image at its natural size; the same bytes give
+/// the same key; a source that doesn't parse completes as a failed load.
 #[test]
 fn test_add_svg_source() {
     let (cache, key_receiver) = create_test_image_cache();
-    let url = ServoUrl::parse("partii-svg:0123456789abcdef-91").unwrap();
     let origin = mock_origin();
 
-    cache.add_svg_source(url.clone(), origin.clone(), svg_image_bytes());
-    let mut tries = 0;
-    let vec_img = loop {
-        handle_pending_key_requests(&cache, &key_receiver);
-        match cache.get_cached_image_status(url.clone(), origin.clone(), None) {
-            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
-                image: net_traits::image_cache::Image::Vector(vec_img),
-                ..
-            }) => break vec_img,
-            ImageCacheResult::Pending(_) => {},
-            ImageCacheResult::ReadyForRequest(_) => panic!("an SVG source is never fetched"),
-            _ => panic!("Expected Pending, then a vector image"),
-        }
-        tries += 1;
-        assert!(tries < 500, "the SVG source was never parsed");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!((vec_img.metadata.width, vec_img.metadata.height), (100, 100));
+    let url = cache.add_svg_source(origin.clone(), svg_image_bytes());
+    assert_eq!(url.scheme(), "partii-svg");
+    assert_eq!(url.path().len(), 64, "a SHA-256 in hex: {url}");
+    let image = wait_for_svg_source(&cache, &key_receiver, &url).expect("parsed");
+    assert_eq!((image.metadata.width, image.metadata.height), (100, 100));
+    assert_eq!(cache.add_svg_source(origin.clone(), svg_image_bytes()), url);
+    assert_ne!(cache.add_svg_source(origin.clone(), svg_of_size(7)), url);
 
-    cache.add_svg_source(url.clone(), origin.clone(), b"not svg".to_vec());
-    assert!(matches!(
-        cache.get_cached_image_status(url, origin, None),
-        ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. })
-    ));
+    let bad = cache.add_svg_source(origin, b"not svg".to_vec());
+    assert!(wait_for_svg_source(&cache, &key_receiver, &bad).is_none());
 }
 
-/// Partii: an SVG source that doesn't parse completes as a failed load, and evicting a key also
-/// drops its load while it is still pending.
+/// Partii: a forced key collision (same digest, different bytes) never reuses the entry: the
+/// second source gets its own key and its own parse; the same bytes again find their own key.
 #[test]
-fn test_add_svg_source_failure_and_eviction() {
-    let (cache, _key_receiver) = create_test_image_cache();
+fn test_add_svg_source_collision_is_not_reused() {
+    let (cache, key_receiver) = create_test_image_cache();
     let origin = mock_origin();
+    let digest = "00".repeat(32);
 
-    let bad = ServoUrl::parse("partii-svg:bad-7").unwrap();
-    cache.add_svg_source(bad.clone(), origin.clone(), b"not svg".to_vec());
-    let mut tries = 0;
-    while !matches!(
-        cache.get_cached_image_status(bad.clone(), origin.clone(), None),
-        ImageCacheResult::FailedToLoadOrDecode
-    ) {
-        tries += 1;
-        assert!(tries < 500, "the failed parse never completed");
-        std::thread::sleep(Duration::from_millis(10));
+    let first = cache.add_svg_source_with_digest(origin.clone(), svg_of_size(10), &digest);
+    let second = cache.add_svg_source_with_digest(origin.clone(), svg_of_size(20), &digest);
+    let same_length = cache.add_svg_source_with_digest(origin.clone(), svg_of_size(30), &digest);
+    assert_eq!(first.path(), digest);
+    assert_ne!(first, second);
+    assert_ne!(second, same_length, "same length, different bytes: not reused either");
+    for (url, size) in [(&first, 10), (&second, 20), (&same_length, 30)] {
+        let image = wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
+        assert_eq!(image.metadata.width, size, "{url} is its own source");
     }
-
-    let gone = ServoUrl::parse("partii-svg:gone-91").unwrap();
-    cache.add_svg_source(gone.clone(), origin.clone(), svg_image_bytes());
-    cache.evict_completed_image(&gone, &origin, &None);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        matches!(
-            cache.get_cached_image_status(gone, origin, None),
-            ImageCacheResult::ReadyForRequest(_)
-        ),
-        "an evicted key is unknown again, whether its parse had finished or not"
+    assert_eq!(
+        cache.add_svg_source_with_digest(origin.clone(), svg_of_size(20), &digest),
+        second
     );
+    assert_eq!(
+        cache.add_svg_source_with_digest(origin, svg_of_size(10), &digest),
+        first
+    );
+}
+
+/// Partii: the cache of SVG sources is bounded. A source stays while an element uses it; once
+/// released it is kept among the newest MAX_UNUSED_SVG_SOURCES unused ones, and older unused ones
+/// are evicted (unknown again). Reusing an unused source takes it out of the eviction queue.
+#[test]
+fn test_svg_sources_are_bounded_and_evicted() {
+    let (cache, key_receiver) = create_test_image_cache();
+    let origin = mock_origin();
+    let extra = 4;
+    let total = MAX_UNUSED_SVG_SOURCES + extra;
+
+    let urls: Vec<_> = (0..total)
+        .map(|i| cache.add_svg_source(origin.clone(), svg_of_size(i as u32 + 1)))
+        .collect();
+    for url in &urls {
+        wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
+    }
+    // A second user of the oldest: releasing one use leaves it in use.
+    assert_eq!(cache.add_svg_source(origin.clone(), svg_of_size(1)), urls[0]);
+    for url in &urls {
+        cache.release_svg_source(url, &origin);
+    }
+    // total - 1 released, so extra - 1 of them over the bound: the oldest go.
+    assert!(!is_unknown(&cache, &urls[0]), "still in use once");
+    for url in &urls[1..extra] {
+        assert!(is_unknown(&cache, url), "{url}: the oldest unused are evicted");
+    }
+    for url in &urls[extra..] {
+        assert!(!is_unknown(&cache, url), "{url}: the newest unused are kept");
+    }
+    // Reused (out of the queue), the oldest released: exactly at the bound, nothing goes.
+    let last = total - 1;
+    assert_eq!(cache.add_svg_source(origin.clone(), svg_of_size(total as u32)), urls[last]);
+    cache.release_svg_source(&urls[0], &origin);
+    assert!(!is_unknown(&cache, &urls[extra]));
+    // One more unused: over the bound again, the oldest kept one goes.
+    cache.release_svg_source(&urls[last], &origin);
+    assert!(is_unknown(&cache, &urls[extra]), "the oldest kept one makes room");
+    assert!(!is_unknown(&cache, &urls[0]));
+    assert!(!is_unknown(&cache, &urls[last]));
+}
+
+/// Partii: the byte bound evicts too: unused sources over MAX_UNUSED_SVG_SOURCE_BYTES go, oldest
+/// first, even below the count bound.
+#[test]
+fn test_svg_sources_byte_bound() {
+    let (cache, key_receiver) = create_test_image_cache();
+    let origin = mock_origin();
+    let padding = " ".repeat(MAX_UNUSED_SVG_SOURCE_BYTES / 3);
+    let big = |n: u32| {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}">{padding}</svg>"#)
+            .into_bytes()
+    };
+    let urls: Vec<_> = (1..=4).map(|n| cache.add_svg_source(origin.clone(), big(n))).collect();
+    for url in &urls {
+        wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
+        cache.release_svg_source(url, &origin);
+    }
+    assert!(is_unknown(&cache, &urls[0]), "over the byte bound: the oldest goes");
+    assert!(!is_unknown(&cache, &urls[3]));
 }
