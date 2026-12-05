@@ -8268,6 +8268,7 @@ dependencies = [
  "servo-script",
  "servo-url",
  "tempfile",
+ "xml5ever",
 ]
 
 [[package]]

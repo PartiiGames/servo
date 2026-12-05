@@ -37,6 +37,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::servoparser::html::serialize_xml_checked;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::svg::svgtransform::{SVGTransform, TransformValue};
 
@@ -143,7 +144,8 @@ impl SVGSVGElement {
         }) {
             return None;
         }
-        let xml_source: String = node.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
+        // Partii (MotionMark step 2d): the same bytes as `Node::xml_serialize`, written directly.
+        let xml_source = serialize_xml_checked(element)?;
         let Some(color) = color else {
             return Some(xml_source);
         };
@@ -201,10 +203,14 @@ impl SVGSVGElement {
             );
         }
 
-        let xml_source = cloned_node
-            .xml_serialize(TraversalScope::IncludeNode)
-            .map_err(|_| ())?;
-        Ok(xml_source.into())
+        let xml_source = match cloned_node.downcast::<Element>() {
+            Some(root) => serialize_xml_checked(root),
+            None => cloned_node
+                .xml_serialize(TraversalScope::IncludeNode)
+                .ok()
+                .map(Into::into),
+        };
+        xml_source.ok_or(())
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
