@@ -434,6 +434,11 @@ impl ServoInner {
     fn finish_shutting_down(&self) {
         debug!("Servo received message that Constellation shutdown is complete");
         self.shutdown_state.set(ShutdownState::FinishedShuttingDown);
+        // The pages are gone: stop every media pipeline before the process exits (their streaming
+        // threads must not outlive what they call into). Bounded inside the backend.
+        if let Some(media) = ServoMedia::try_get() {
+            media.shutdown_all();
+        }
         self.paint.borrow_mut().finish_shutting_down();
     }
 

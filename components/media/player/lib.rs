@@ -54,12 +54,22 @@ pub struct SeekLock {
     pub lock_channel: GenericSender<SeekLockMsg>,
 }
 
+/// How long [`SeekLock::unlock`] waits for the player to take the reply. The player acks as soon
+/// as it has the reply, so this only runs out when the player has gone (shut down, or its seek
+/// wait timed out).
+pub const SEEK_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl SeekLock {
+    /// Answers the player's seek request. Never panics and never blocks for long: a player that
+    /// has gone (its receiver dropped, or it stopped waiting) just doesn't get the reply.
     pub fn unlock(&self, result: bool) {
-        let (ack_sender, ack_recv) =
-            generic_channel::channel::<()>().expect("Could not create IPC channel");
-        self.lock_channel.send((result, ack_sender)).unwrap();
-        ack_recv.recv().unwrap()
+        let Some((ack_sender, ack_recv)) = generic_channel::channel::<()>() else {
+            return;
+        };
+        if self.lock_channel.send((result, ack_sender)).is_err() {
+            return;
+        }
+        let _ = ack_recv.try_recv_timeout(SEEK_ACK_TIMEOUT);
     }
 }
 
@@ -131,4 +141,35 @@ pub trait Player: Send + MediaInstance {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// The player dropped its seek receiver (it was shut down) before the page answered.
+    #[test]
+    fn unlock_after_the_player_dropped_its_receiver() {
+        let (lock_channel, recv) = generic_channel::channel::<SeekLockMsg>().unwrap();
+        drop(recv);
+        let start = Instant::now();
+        SeekLock { lock_channel }.unlock(true);
+        assert!(start.elapsed() < SEEK_ACK_TIMEOUT);
+    }
+
+    /// The player took the reply but never acked (it timed out and moved on): bounded wait.
+    #[test]
+    fn unlock_without_an_ack_is_bounded() {
+        let (lock_channel, recv) = generic_channel::channel::<SeekLockMsg>().unwrap();
+        let start = Instant::now();
+        SeekLock { lock_channel }.unlock(false);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= SEEK_ACK_TIMEOUT && elapsed < SEEK_ACK_TIMEOUT * 3, "{elapsed:?}");
+        let (result, ack) = recv.recv().unwrap();
+        assert!(!result);
+        // Acking after unlock gave up is harmless.
+        let _ = ack.send(());
+    }
 }

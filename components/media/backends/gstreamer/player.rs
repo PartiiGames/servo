@@ -6,8 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, Once};
-use std::time;
+use std::sync::{Arc, Mutex, Once, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{self, Duration, Instant};
 
 use byte_slice_cast::AsSliceOf;
 use glib;
@@ -16,7 +17,7 @@ use gstreamer;
 use gstreamer_app;
 use gstreamer_play;
 use gstreamer_play::prelude::*;
-use servo_base::generic_channel::{self, GenericCallback, GenericReceiver};
+use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, TryReceiveError};
 use servo_media::MediaInstanceError;
 use servo_media_player::audio::AudioRenderer;
 use servo_media_player::context::PlayerGLContext;
@@ -403,7 +404,10 @@ impl PlayerInner {
 
 macro_rules! notify(
     ($observer:expr_2021, $event:expr_2021) => {
-        $observer.lock().unwrap().send($event)
+        $observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send($event)
     };
 );
 
@@ -428,8 +432,117 @@ impl SeekChannel {
         self.sender.clone()
     }
 
-    fn _await(&self) -> SeekLockMsg {
-        self.recv.recv().unwrap()
+    /// Drops replies left over from an earlier seek whose wait ended (timed out or cancelled)
+    /// before the page answered, so they aren't taken for this seek's reply.
+    fn drain_stale(&self) {
+        while self.recv.try_recv().is_ok() {}
+    }
+
+    /// Waits for the page's reply to a seek, at most `timeout`, and gives up early once `cancel`
+    /// is set (the player is shutting down) or the channel is gone. Runs on a GStreamer
+    /// streaming thread, so it must never block forever or panic.
+    fn wait_reply(&self, cancel: &AtomicBool, timeout: Duration) -> SeekReply {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return SeekReply::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return SeekReply::TimedOut;
+            }
+            match self.recv.try_recv_timeout((deadline - now).min(SEEK_POLL_INTERVAL)) {
+                Ok((result, ack)) => return SeekReply::Done(result, ack),
+                Err(TryReceiveError::Empty) => continue,
+                Err(TryReceiveError::ReceiveError(_)) => return SeekReply::Disconnected,
+            }
+        }
+    }
+}
+
+/// How a seek's wait for the page ended.
+enum SeekReply {
+    Done(bool, generic_channel::GenericSender<()>),
+    TimedOut,
+    Cancelled,
+    Disconnected,
+}
+
+/// How long the servosrc seek callback waits for the page to answer a seek before failing it.
+const SEEK_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a waiting seek checks whether the player is shutting down.
+const SEEK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a player's shutdown may take to bring its pipeline to NULL before it is logged and
+/// left behind; also the bound on [`wait_for_shutdowns`] at exit.
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The shutdown workers still running (see [`GStreamerPlayer::shut_down`]).
+static SHUTDOWN_WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Stops a player's pipeline off the calling thread (the script thread must not stall on page
+/// close or exit): pushes EOS into the source, then the pipeline to NULL, and only then drops the
+/// Play and its signal adapter, so no streaming thread runs into a half-torn-down player.
+fn spawn_shutdown_worker(inner: Arc<Mutex<PlayerInner>>) {
+    let worker = thread::Builder::new()
+        .name("GStreamerPlayer shutdown".to_owned())
+        .spawn(move || {
+            let start = Instant::now();
+            let (play, adapter, pipeline) = {
+                let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(PlayerSource::Seekable(ref source)) = inner.source {
+                    let _ = source.push_end_of_stream();
+                }
+                inner.source = None;
+                (
+                    inner.player.clone(),
+                    inner.signal_adapter.clone(),
+                    inner.player.pipeline(),
+                )
+            };
+            play.stop();
+            let changed = pipeline.set_state(gstreamer::State::Null);
+            let (_, current, _) = pipeline.state(gstreamer::ClockTime::from_seconds(
+                SHUTDOWN_TIMEOUT.as_secs(),
+            ));
+            let elapsed = start.elapsed();
+            if current != gstreamer::State::Null || elapsed > SHUTDOWN_TIMEOUT {
+                log::warn!(
+                    "GStreamer player shutdown: pipeline {current:?} after {elapsed:?} \
+                     ({changed:?}); dropping it anyway"
+                );
+            }
+            drop(pipeline);
+            drop(adapter);
+            drop(play);
+            drop(inner);
+        });
+    match worker {
+        Ok(handle) => {
+            let mut workers = SHUTDOWN_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+            workers.retain(|w| !w.is_finished());
+            workers.push(handle);
+        },
+        Err(error) => log::warn!("GStreamer player shutdown: no worker thread ({error})"),
+    }
+}
+
+/// Waits for the running shutdown workers, `timeout` in all; logs the ones still running.
+pub(crate) fn wait_for_shutdowns(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let workers = std::mem::take(&mut *SHUTDOWN_WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut left = 0;
+    for worker in workers {
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        } else {
+            left += 1;
+        }
+    }
+    if left > 0 {
+        log::warn!("GStreamer: {left} player shutdown(s) still running after {timeout:?} at exit");
     }
 }
 
@@ -454,6 +567,14 @@ pub struct GStreamerPlayer {
     /// Whether to enable download buffering. This is only enabled heuristically for some media,
     /// because it causes issues in certain situations. See <https://github.com/servo/servo/issues/23241>.
     download_buffering_enabled: AtomicBool,
+    /// The signal handlers `setup` connected (on the signal adapter, and the pipeline's
+    /// `source-setup`), disconnected at shutdown.
+    adapter_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+    source_setup_handler: RefCell<Option<glib::SignalHandlerId>>,
+    /// Set at shutdown: a seek waiting for the page gives up (fails) at once.
+    seek_cancel: Arc<AtomicBool>,
+    /// The player has been shut down: no new pipeline is set up.
+    is_shut_down: Cell<bool>,
 }
 
 impl GStreamerPlayer {
@@ -486,12 +607,41 @@ impl GStreamerPlayer {
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
+            adapter_handlers: RefCell::new(Vec::new()),
+            source_setup_handler: RefCell::new(None),
+            seek_cancel: Arc::new(AtomicBool::new(false)),
+            is_shut_down: Cell::new(false),
         }
+    }
+
+    /// Shuts the player down for good: a pending seek is released, the signal handlers go,
+    /// and a worker thread stops the pipeline (see [`spawn_shutdown_worker`]). Never blocks.
+    fn shut_down(&self) {
+        if self.is_shut_down.replace(true) {
+            return;
+        }
+        self.seek_cancel.store(true, Ordering::Release);
+        let Some(inner) = self.inner.borrow_mut().take() else {
+            return;
+        };
+        {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            for id in self.adapter_handlers.borrow_mut().drain(..) {
+                guard.signal_adapter.disconnect(id);
+            }
+            if let Some(id) = self.source_setup_handler.borrow_mut().take() {
+                guard.player.pipeline().disconnect(id);
+            }
+        }
+        spawn_shutdown_worker(inner);
     }
 
     fn setup(&self) -> Result<(), PlayerError> {
         if self.inner.borrow().is_some() {
             return Ok(());
+        }
+        if self.is_shut_down.get() {
+            return Err(PlayerError::Backend("The player has been shut down".to_owned()));
         }
 
         // Check that we actually have the elements that we
@@ -656,23 +806,30 @@ impl GStreamerPlayer {
 
         let inner = self.inner.borrow();
         let inner = inner.as_ref().unwrap();
+        // The handlers below hold the player's state weakly: PlayerInner owns the Play and the
+        // signal adapter, so a strong reference here would keep both alive forever (the pipeline
+        // never reaching NULL). Their ids are kept, to disconnect them at shutdown.
+        let mut handlers = Vec::new();
         let observer = self.observer.clone();
         // Handle `end-of-stream` signal.
-        signal_adapter.connect_end_of_stream(move |_| {
+        handlers.push(signal_adapter.connect_end_of_stream(move |_| {
             let _ = notify!(observer, PlayerEvent::EndOfStream);
-        });
+        }));
 
         let observer = self.observer.clone();
         // Handle `error` signal
-        signal_adapter.connect_error(move |_self, error, _details| {
+        handlers.push(signal_adapter.connect_error(move |_self, error, _details| {
             let _ = notify!(observer, PlayerEvent::Error(error.to_string()));
-        });
+        }));
 
-        let inner_clone = inner.clone();
+        let inner_weak = Arc::downgrade(inner);
         let observer = self.observer.clone();
         // Handle `state-changed` signal.
-        signal_adapter.connect_state_changed(move |_, play_state| {
-            inner_clone.lock().unwrap().play_state = play_state;
+        handlers.push(signal_adapter.connect_state_changed(move |_, play_state| {
+            let Some(inner) = inner_weak.upgrade() else {
+                return;
+            };
+            inner.lock().unwrap_or_else(|e| e.into_inner()).play_state = play_state;
 
             let state = match play_state {
                 gstreamer_play::PlayState::Buffering => Some(PlaybackState::Buffering),
@@ -684,31 +841,34 @@ impl GStreamerPlayer {
             if let Some(v) = state {
                 let _ = notify!(observer, PlayerEvent::StateChanged(v));
             }
-        });
+        }));
 
         let observer = self.observer.clone();
         // Handle `position-update` signal.
-        signal_adapter.connect_position_updated(move |_, position| {
+        handlers.push(signal_adapter.connect_position_updated(move |_, position| {
             if let Some(seconds) = position.map(|p| p.seconds_f64()) {
                 let _ = notify!(observer, PlayerEvent::PositionChanged(seconds));
             }
-        });
+        }));
 
         let observer = self.observer.clone();
         // Handle `seek-done` signal.
-        signal_adapter.connect_seek_done(move |_, position| {
+        handlers.push(signal_adapter.connect_seek_done(move |_, position| {
             let _ = notify!(observer, PlayerEvent::SeekDone(position.seconds_f64()));
-        });
+        }));
 
         // Handle `media-info-updated` signal.
-        let inner_clone = inner.clone();
+        let inner_weak = Arc::downgrade(inner);
         let observer = self.observer.clone();
-        signal_adapter.connect_media_info_updated(move |_, info| {
+        handlers.push(signal_adapter.connect_media_info_updated(move |_, info| {
             let Ok(metadata) = metadata_from_media_info(info) else {
                 return;
             };
+            let Some(inner) = inner_weak.upgrade() else {
+                return;
+            };
 
-            let mut inner = inner_clone.lock().unwrap();
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
 
             if inner.last_metadata.as_ref() == Some(&metadata) {
                 return;
@@ -742,12 +902,12 @@ impl GStreamerPlayer {
             if send_pause_event {
                 let _ = notify!(observer, PlayerEvent::StateChanged(PlaybackState::Paused));
             }
-        });
+        }));
 
         // Handle `duration-changed` signal.
-        let inner_clone = inner.clone();
+        let inner_weak = Arc::downgrade(inner);
         let observer = self.observer.clone();
-        signal_adapter.connect_duration_changed(move |_, duration| {
+        handlers.push(signal_adapter.connect_duration_changed(move |_, duration| {
             let duration = duration.map(|duration| {
                 time::Duration::new(
                     duration.seconds(),
@@ -755,7 +915,10 @@ impl GStreamerPlayer {
                 )
             });
 
-            let mut inner = inner_clone.lock().unwrap();
+            let Some(inner) = inner_weak.upgrade() else {
+                return;
+            };
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut metadata) = inner.last_metadata &&
                 metadata.duration != duration
             {
@@ -768,7 +931,8 @@ impl GStreamerPlayer {
                 );
                 let _ = notify!(observer, PlayerEvent::DurationChanged(duration));
             }
-        });
+        }));
+        *self.adapter_handlers.borrow_mut() = handlers;
 
         if let Some(video_renderer) = self.video_renderer.clone() {
             // Creates a closure that renders a frame using the video_renderer
@@ -822,7 +986,8 @@ impl GStreamerPlayer {
         };
 
         let (receiver, error_handler_id) = {
-            let inner_clone = inner.clone();
+            let inner_weak = Arc::downgrade(inner);
+            let seek_cancel = self.seek_cancel.clone();
             let inner = inner.lock().unwrap();
             let pipeline = inner.player.pipeline();
 
@@ -832,15 +997,15 @@ impl GStreamerPlayer {
             let sender_clone = sender.clone();
             let is_ready_clone = self.is_ready.clone();
             let observer = self.observer.clone();
-            pipeline.connect("source-setup", false, move |args| {
-                let source = args[1].get::<gstreamer::Element>().unwrap();
-
-                let mut inner = inner_clone.lock().unwrap();
+            let source_setup = pipeline.connect("source-setup", false, move |args| {
+                let source = args[1].get::<gstreamer::Element>().ok()?;
+                let inner = inner_weak.upgrade()?;
+                let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                 let source = match inner.stream_type {
                     StreamType::Seekable => {
                         let servosrc = source
                             .dynamic_cast::<ServoSrc>()
-                            .expect("Source element is expected to be a ServoSrc!");
+                            .ok()?;
 
                         if inner.input_size > 0 {
                             servosrc.set_size(inner.input_size as i64);
@@ -856,6 +1021,7 @@ impl GStreamerPlayer {
                         let enough_data_ = inner.enough_data.clone();
                         let enough_data__ = inner.enough_data.clone();
                         let seek_channel = Arc::new(Mutex::new(SeekChannel::new()));
+                        let seek_cancel = seek_cancel.clone();
                         servosrc.set_callbacks(
                             gstreamer_app::AppSrcCallbacks::builder()
                                 .need_data(move |_, _| {
@@ -876,26 +1042,43 @@ impl GStreamerPlayer {
                                     let _ = notify!(observer__, PlayerEvent::EnoughData);
                                 })
                                 .seek_data(move |_, offset| {
-                                    let (ret, ack_channel) = if servosrc_.set_seek_offset(offset) {
+                                    // A GStreamer streaming thread: never block forever, never
+                                    // panic. No answer within SEEK_REPLY_TIMEOUT, a shutdown or a
+                                    // dropped channel fail the seek (false).
+                                    if !servosrc_.set_seek_offset(offset) {
+                                        servosrc_.set_seek_done();
+                                        return true;
+                                    }
+                                    let reply = {
+                                        let channel = seek_channel
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        channel.drain_stale();
                                         let _ = notify!(
                                             observer___,
-                                            PlayerEvent::SeekData(
-                                                offset,
-                                                seek_channel.lock().unwrap().sender()
-                                            )
+                                            PlayerEvent::SeekData(offset, channel.sender())
                                         );
-                                        let (ret, ack_channel) =
-                                            seek_channel.lock().unwrap()._await();
-                                        (ret, Some(ack_channel))
-                                    } else {
-                                        (true, None)
+                                        channel.wait_reply(&seek_cancel, SEEK_REPLY_TIMEOUT)
                                     };
-
                                     servosrc_.set_seek_done();
-                                    if let Some(ack_channel) = ack_channel {
-                                        ack_channel.send(()).unwrap();
+                                    match reply {
+                                        SeekReply::Done(ret, ack_channel) => {
+                                            let _ = ack_channel.send(());
+                                            ret
+                                        },
+                                        SeekReply::TimedOut => {
+                                            log::warn!(
+                                                "GStreamer player: no answer to a seek to byte \
+                                                 {offset} within {SEEK_REPLY_TIMEOUT:?}"
+                                            );
+                                            let _ = notify!(
+                                                observer___,
+                                                PlayerEvent::Error("Seek timed out".to_owned())
+                                            );
+                                            false
+                                        },
+                                        SeekReply::Cancelled | SeekReply::Disconnected => false,
                                     }
-                                    ret
                                 })
                                 .build(),
                         );
@@ -905,7 +1088,7 @@ impl GStreamerPlayer {
                     StreamType::Stream => {
                         let media_stream_src = source
                             .dynamic_cast::<ServoMediaStreamSrc>()
-                            .expect("Source element is expected to be a ServoMediaStreamSrc!");
+                            .ok()?;
                         let sender_clone = sender.clone();
                         is_ready_clone.call_once(|| {
                             let _ = notify!(sender_clone, Ok(()));
@@ -918,6 +1101,7 @@ impl GStreamerPlayer {
 
                 None
             });
+            *self.source_setup_handler.borrow_mut() = Some(source_setup);
 
             let error_handler_id =
                 signal_adapter.connect_error(move |signal_adapter, error, _details| {
@@ -1041,11 +1225,16 @@ impl MediaInstance for GStreamerPlayer {
 
         self.play().map_err(|_| MediaInstanceError)
     }
+
+    fn shutdown(&self) {
+        self.shut_down();
+    }
 }
 
 impl Drop for GStreamerPlayer {
     fn drop(&mut self) {
-        let _ = self.stop();
+        // Off this thread: the pipeline goes to NULL on a shutdown worker (spawn_shutdown_worker).
+        self.shut_down();
         let (tx_ack, rx_ack) = mpsc::channel();
         let _ = self
             .backend_chan
@@ -1057,5 +1246,69 @@ impl Drop for GStreamerPlayer {
                 tx_ack,
             });
         let _ = rx_ack.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page side drops its end of the seek (the media element went away) without answering:
+    /// the streaming thread's wait ends at the timeout instead of blocking forever.
+    #[test]
+    fn seek_reply_dropped_mid_seek_times_out() {
+        let channel = SeekChannel::new();
+        let lock = channel.sender();
+        let cancel = AtomicBool::new(false);
+        let page = thread::spawn(move || drop(lock));
+        let start = Instant::now();
+        let reply = channel.wait_reply(&cancel, Duration::from_millis(300));
+        page.join().unwrap();
+        assert!(matches!(reply, SeekReply::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A shutdown while a seek waits releases it at once.
+    #[test]
+    fn shutdown_releases_a_waiting_seek() {
+        let channel = SeekChannel::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_ = cancel.clone();
+        let shutdown = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel_.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let reply = channel.wait_reply(&cancel, Duration::from_secs(30));
+        shutdown.join().unwrap();
+        assert!(matches!(reply, SeekReply::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The page answers but drops the ack's receiver first: acking must not panic.
+    #[test]
+    fn ack_to_a_dropped_receiver_does_not_panic() {
+        let channel = SeekChannel::new();
+        let (ack, ack_recv) = generic_channel::channel::<()>().unwrap();
+        drop(ack_recv);
+        channel.sender().lock_channel.send((true, ack)).unwrap();
+        match channel.wait_reply(&AtomicBool::new(false), Duration::from_secs(5)) {
+            SeekReply::Done(result, ack) => {
+                assert!(result);
+                let _ = ack.send(());
+            },
+            _ => panic!("expected the page's reply"),
+        }
+    }
+
+    /// A late answer to an earlier, abandoned seek is not taken for the next seek's reply.
+    #[test]
+    fn stale_reply_is_drained() {
+        let channel = SeekChannel::new();
+        let (ack, _ack_recv) = generic_channel::channel::<()>().unwrap();
+        channel.sender().lock_channel.send((false, ack)).unwrap();
+        channel.drain_stale();
+        let reply = channel.wait_reply(&AtomicBool::new(false), Duration::from_millis(100));
+        assert!(matches!(reply, SeekReply::TimedOut));
     }
 }

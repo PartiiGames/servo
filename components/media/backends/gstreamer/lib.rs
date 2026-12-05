@@ -145,23 +145,27 @@ impl GStreamerBackend {
         thread::Builder::new()
             .name("GStreamerBackend ShutdownThread".to_owned())
             .spawn(move || {
-                match recvr.recv().unwrap() {
-                    BackendMsg::Shutdown {
-                        context,
-                        id,
-                        tx_ack,
-                    } => {
-                        let mut instances_ = instances_.lock().unwrap();
+                // Every instance's shutdown, for the backend's whole life (it used to handle the
+                // first one and exit, so every later instance stayed registered). Ends when the
+                // backend and every instance holding a sender are gone.
+                while let Ok(BackendMsg::Shutdown {
+                    context,
+                    id,
+                    tx_ack,
+                }) = recvr.recv()
+                {
+                    {
+                        let mut instances_ = instances_.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(vec) = instances_.get_mut(&context) {
                             vec.retain(|m| m.0 != id);
                             if vec.is_empty() {
                                 instances_.remove(&context);
                             }
                         }
-                        // tell caller we are done removing this instance
-                        let _ = tx_ack.send(());
-                    },
-                };
+                    }
+                    // tell caller we are done removing this instance
+                    let _ = tx_ack.send(());
+                }
             })
             .unwrap();
 
@@ -325,6 +329,22 @@ impl Backend for GStreamerBackend {
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor> {
         Box::new(GStreamerDeviceMonitor::new())
+    }
+
+    fn shutdown_all(&self) {
+        // Instances still alive at exit (a page that never dropped its player): shut them down
+        // like a drop would. Collected first, so no instance lock is taken under the map's lock.
+        let live: Vec<Arc<Mutex<dyn MediaInstance>>> = {
+            let map = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .flat_map(|v| v.iter().filter_map(|(_, weak)| weak.upgrade()))
+                .collect()
+        };
+        for instance in live {
+            instance.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+        }
+        // Then wait for every player's pipeline to reach NULL (dropped earlier or just now).
+        player::wait_for_shutdowns(player::SHUTDOWN_TIMEOUT);
     }
 }
 

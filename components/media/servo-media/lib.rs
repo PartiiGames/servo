@@ -87,6 +87,10 @@ pub trait Backend: Send + Sync {
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor>;
 
+    /// Shuts every media instance down and waits (bounded) for their pipelines to stop, before
+    /// the process exits. Called once, after the constellation has shut down.
+    fn shutdown_all(&self) {}
+
     /// The sample rate a realtime AudioContext gets when the page doesn't ask for one: the
     /// output device's rate, per the Web Audio spec. Backends that don't know it keep 44100.
     fn preferred_sample_rate(&self) -> f32 {
@@ -126,6 +130,11 @@ impl ServoMedia {
 
     pub fn get() -> Arc<ServoMedia> {
         INSTANCE.wait().clone()
+    }
+
+    /// The instance if it has been created, without waiting for it.
+    pub fn try_get() -> Option<Arc<ServoMedia>> {
+        INSTANCE.get().cloned()
     }
 }
 

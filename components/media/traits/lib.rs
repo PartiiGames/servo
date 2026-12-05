@@ -35,6 +35,9 @@ pub trait MediaInstance: Send {
     fn mute(&self, val: bool) -> Result<(), MediaInstanceError>;
     fn suspend(&self) -> Result<(), MediaInstanceError>;
     fn resume(&self) -> Result<(), MediaInstanceError>;
+    /// Releases the instance's media pipeline for good (process exit): later calls fail. The
+    /// default does nothing; backends whose instances hold threads or OS resources override it.
+    fn shutdown(&self) {}
 }
 
 #[derive(MallocSizeOf)]
