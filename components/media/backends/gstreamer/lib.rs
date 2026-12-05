@@ -145,23 +145,27 @@ impl GStreamerBackend {
         thread::Builder::new()
             .name("GStreamerBackend ShutdownThread".to_owned())
             .spawn(move || {
-                match recvr.recv().unwrap() {
-                    BackendMsg::Shutdown {
-                        context,
-                        id,
-                        tx_ack,
-                    } => {
-                        let mut instances_ = instances_.lock().unwrap();
+                // Every instance's shutdown, for the backend's whole life (it used to handle the
+                // first one and exit, so every later instance stayed registered). Ends when the
+                // backend and every instance holding a sender are gone.
+                while let Ok(BackendMsg::Shutdown {
+                    context,
+                    id,
+                    tx_ack,
+                }) = recvr.recv()
+                {
+                    {
+                        let mut instances_ = instances_.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(vec) = instances_.get_mut(&context) {
                             vec.retain(|m| m.0 != id);
                             if vec.is_empty() {
                                 instances_.remove(&context);
                             }
                         }
-                        // tell caller we are done removing this instance
-                        let _ = tx_ack.send(());
-                    },
-                };
+                    }
+                    // tell caller we are done removing this instance
+                    let _ = tx_ack.send(());
+                }
             })
             .unwrap();
 
