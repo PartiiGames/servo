@@ -458,10 +458,85 @@ impl AttributeStorage {
 #[expect(unsafe_code)]
 unsafe impl crate::dom::bindings::trace::JSTraceable for AttributeStorage {
     unsafe fn trace(&self, trc: *mut js::jsapi::JSTracer) {
-        for entry in self.0.borrow().iter() {
+        // SAFETY: trace hooks run while the mutator is stopped (a GC slice marks with script paused), so no
+        // `borrow_mut` of this cell is live: every `borrow_mut` above is scoped to pure Rust work (Vec push,
+        // remove, index assignment; `ensure_dom` drops its borrow before `Attr::new`), none can reach a GC.
+        // `borrow()` here wrote the cell's non-atomic borrow flag. SpiderMonkey's parallel marking (on by
+        // default, gc_scheduler.rs PARALLEL_MARKING_DEFAULT) runs trace hooks on GC helper threads and on the
+        // script thread together; two of them in this hook at once lose an update, the flag ends at -1
+        // ("mutably borrowed") and the next borrow panics inside the GC, which cannot unwind and aborts
+        // (JetStream full run, crash-repro ps1b shipA run 9: storage.rs:461 "RefCell already mutably
+        // borrowed" on Script#1). `borrow_for_gc_trace` only reads the flag, as DomRefCell's own trace impls do
+        // (script_bindings/cell.rs).
+        for entry in unsafe { self.0.borrow_for_gc_trace() }.iter() {
             if let AttributeEntry::Dom(attr) = entry {
                 unsafe { js::rust::Trace::trace(attr, trc) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use html5ever::local_name;
+    use style::attr::AttrValue;
+    use style::thread_state::{self, ThreadState};
+
+    use super::{AttrName, AttributeStorage, ContentAttributeData};
+    use crate::dom::bindings::trace::JSTraceable;
+
+    /// The storage, shared with threads that stand in for SpiderMonkey's parallel-marking helpers.
+    #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+    struct Shared(AttributeStorage);
+    // SAFETY (test only): the threads only call `trace`, which must not write the cell, exactly what is tested.
+    #[expect(unsafe_code)]
+    unsafe impl Sync for Shared {}
+    #[expect(unsafe_code)]
+    unsafe impl Send for Shared {}
+
+    /// Regression (crash-repro ps1b shipA run 9, "RefCell already mutably borrowed" at storage.rs:461): the trace
+    /// hook runs on GC helper threads and the script thread together under parallel marking. With `borrow()` it
+    /// wrote the cell's non-atomic borrow flag: off the script thread that fails `assert_in_script` (debug), and
+    /// concurrent traces lose flag updates and leave the cell "mutably borrowed" (release). Raw entries only, so
+    /// the null tracer is never called.
+    #[test]
+    #[expect(unsafe_code)]
+    fn trace_from_parallel_marking_threads_leaves_borrow_flag_clear() {
+        thread_state::initialize(ThreadState::SCRIPT);
+        let storage = Arc::new(Shared(AttributeStorage::default()));
+        for i in 0..8 {
+            storage.0.push_raw(ContentAttributeData {
+                identifier: AttrName::Unqualified(local_name!("id")),
+                value: AttrValue::String(format!("v{i}")),
+            });
+        }
+        let go = Arc::new(AtomicBool::new(false));
+        let helpers: Vec<_> = (0..4)
+            .map(|_| {
+                let (storage, go) = (storage.clone(), go.clone());
+                std::thread::spawn(move || {
+                    while !go.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    for _ in 0..200_000 {
+                        unsafe { storage.0.trace(std::ptr::null_mut()) };
+                    }
+                })
+            })
+            .collect();
+        go.store(true, Ordering::Release);
+        for _ in 0..200_000 {
+            unsafe { storage.0.trace(std::ptr::null_mut()) };
+        }
+        let panicked = helpers.into_iter().map(|h| h.join()).filter(Result::is_err).count();
+        assert_eq!(panicked, 0, "trace panicked on a marking helper thread");
+        assert!(
+            storage.0.0.try_borrow_mut().is_ok(),
+            "trace left the borrow flag set (lost update between marking threads)"
+        );
+        assert_eq!(storage.0.borrow().len(), 8);
     }
 }

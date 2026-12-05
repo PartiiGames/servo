@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::UnsafeCell;
-use std::mem;
 use std::ops::{Deref, DerefMut, Drop};
 
 use js::jsapi::JSTracer;
@@ -14,9 +13,8 @@ pub(crate) use script_bindings::weakref::*;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::JSTraceable;
 
-/// A mutable weak reference to a JS-managed DOM object. On tracing,
-/// the contained weak reference is dropped if the pointee was already
-/// collected.
+/// A mutable weak reference to a JS-managed DOM object. A reference to a collected pointee stays until the
+/// next `set` (rooting it gives `None`).
 pub(crate) struct MutableWeakRef<T: WeakReferenceable> {
     cell: UnsafeCell<Option<WeakRef<T>>>,
 }
@@ -51,18 +49,18 @@ impl<T: WeakReferenceable> MallocSizeOf for MutableWeakRef<T> {
     }
 }
 
+// Trace hooks of weak containers do nothing (the references are weak). They used to drop dead references here,
+// but a trace hook may run on a SpiderMonkey parallel-marking helper thread, together with other markers: dropping
+// or checking a `WeakRef` there touches the target's non-atomic `Rc` counts (`is_alive` upgrades) and, for the
+// containers, the cell's non-atomic borrow flag (`borrow_mut`), from a thread that is not the script thread and
+// alongside other markers. Dead references are now dropped on the script thread: `root` gives `None` for them,
+// `set` replaces them, and the containers prune before they grow (`WeakRefVec::push_pruned`).
 unsafe impl<T: WeakReferenceable> JSTraceable for MutableWeakRef<T> {
-    unsafe fn trace(&self, _: *mut JSTracer) {
-        let ptr = self.cell.get();
-        let value = unsafe { &mut *ptr };
-        if value.as_ref().is_some_and(|value| !value.is_alive()) {
-            mem::drop(value.take().unwrap());
-        }
-    }
+    unsafe fn trace(&self, _: *mut JSTracer) {}
 }
 
-/// A vector of weak references. On tracing, the vector retains
-/// only references which still point to live objects.
+/// A vector of weak references. Dead references are dropped by `update`, `retain_alive` and
+/// `push_pruned` (script thread only; tracing does not touch the vector).
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
 #[derive(MallocSizeOf)]
 pub(crate) struct WeakRefVec<T: WeakReferenceable> {
@@ -94,6 +92,15 @@ impl<T: WeakReferenceable> WeakRefVec<T> {
     /// Clears the vector of its dead references.
     pub(crate) fn retain_alive(&mut self) {
         self.update(|_| ());
+    }
+
+    /// Push a reference, first dropping the dead ones when the vector is full (so a vector that only ever
+    /// grows stays bounded by its live entries, at amortized O(1) per push). Script thread only.
+    pub(crate) fn push_pruned(&mut self, weak_ref: WeakRef<T>) {
+        if self.vec.len() == self.vec.capacity() {
+            self.retain_alive();
+        }
+        self.vec.push(weak_ref);
     }
 }
 
@@ -146,7 +153,9 @@ impl<T: WeakReferenceable> DOMTracker<T> {
     }
 
     pub(crate) fn track(&self, dom_object: &T) {
-        self.dom_objects.borrow_mut().push(WeakRef::new(dom_object));
+        self.dom_objects
+            .borrow_mut()
+            .push_pruned(WeakRef::new(dom_object));
     }
 
     pub(crate) fn for_each<F: FnMut(DomRoot<T>)>(&self, mut f: F) {
@@ -159,7 +168,6 @@ impl<T: WeakReferenceable> DOMTracker<T> {
 
 #[expect(unsafe_code)]
 unsafe impl<T: WeakReferenceable> JSTraceable for DOMTracker<T> {
-    unsafe fn trace(&self, _: *mut JSTracer) {
-        self.dom_objects.borrow_mut().retain_alive();
-    }
+    // Nothing to trace (weak); see `MutableWeakRef`'s impl for why dead entries are not dropped here.
+    unsafe fn trace(&self, _: *mut JSTracer) {}
 }
