@@ -1,8 +1,10 @@
 # GStreamer playback segfault (video_loop_base): stack, triggers and the player shutdown
 
-Status: open, analysis only, no fix code yet (2026-12-04). Found by the svg-dom
-stream while judging fork 39a49eee; the same on the old fork 3f6d027d9.
-WPT meta marks the test flaky (30844d8e).
+Status: closed as a GStreamer 1.24.2 decodebin3 bug (2026-12-04, see "Outcome" at
+the end). Found by the svg-dom stream while judging fork 39a49eee; the same on the
+old fork 3f6d027d9. WPT meta marks the affected media tests flaky (30844d8e).
+GStreamer is only in stock servoshell and WPT runs: partii-runtime and the launcher
+build the native media backend (media-native), so players never run this code.
 
 ## What crashes
 
@@ -196,3 +198,64 @@ The run13 artifacts (res13.tgz) are in the svg-dom stream scratchpad:
 - per-round raw.log and gst.log;
 - 12 `gdb-core.*.txt` files with all-thread backtraces;
 - the job script, run13.sh.
+
+## Outcome (2026-12-04)
+
+### Named frames (run21, run24)
+
+Symbols from the exact-version Launchpad dbgsym packages (libgstreamer1.0-0
+1.24.2-1ubuntu0.2, gstreamer1.0-plugins-base 1.24.2-1ubuntu0.7, Ubuntu noble),
+loaded with `set debug-file-directory` (debuginfod named only glibc).
+
+Mid-playback and at exit, old code (run21, 3 of 3 cores), on a streaming thread:
+
+```
+#7  all_inputs_are_eos (dbin=0x1ae)                 gstdecodebin3-parse.c:89
+    (or g_mutex_lock (mutex=0x...1cf))              gstdecodebin3-parse.c:294
+#8  parse_chain_output_probe (pad=[GstPad|src], input=...)   gstdecodebin3-parse.c:292
+#9  probe_hook_marshal                              gstpad.c:3695
+#16 gst_pad_push_event (sticky events)              gstpad.c:5737
+#28 uri_src_probe                                   gsturidecodebin3.c:1263
+```
+
+The probe's DecodebinInput points at a freed decodebin3: a use-after-free inside
+decodebin3 while uridecodebin3 switches or removes its source (loop seek, element
+removal, exit).
+
+With the teardown change on this branch (08bb16c0, pipelines really reach NULL),
+the crash moves to the NULL transition itself (run24, 3 of 3 cores; on the
+"GStreamerPlayer shutdown" worker or on GstPlay's own thread):
+
+```
+#11 gst_object_replace (oldobj=0x8, newobj=0x0)     gstobject.c:354
+#12 remove_input_stream (dbin=[decodebin3-0], stream=0x0)    gstdecodebin3-parse.c:416
+#13 reset_input                                     gstdecodebin3.c:1246
+#14 gst_decodebin3_reset                            gstdecodebin3.c:673
+#15 gst_decodebin3_change_state (PAUSED_TO_READY)   gstdecodebin3.c:3737
+#25 gst_play_bin3_change_state (PAUSED_TO_READY)    gstplaybin3.c:2710
+#27 gst_element_set_state (playbin3, NULL)  <- spawn_shutdown_worker / gst_play_stop_internal
+```
+
+Both are decodebin3 (1.24.2) faults on input reset/removal, not Servo lifetime bugs.
+
+### Teardown fix A/B (run23)
+
+Fork 08bb16c0 (weak refs, handler disconnects, shutdown worker, shutdown_all at
+exit, looping ShutdownThread, bounded seeks) vs e61bbea8, one boat VM, ABAB x6,
+8-video stress pages, 15 s cap. SIGSEGV runs: old 25/36, new 28/36 (full 6/6 vs
+6/6, seek 2/6 vs 2/6, cycle 6/6 vs 6/6, loop 1/6 vs 2/6, close at 3 s 6/6 vs 6/6
+and 4/6 vs 6/6). No change: the fix makes dropped players actually tear down, and
+the teardown hits the decodebin3 fault. Not landed.
+
+### No playbin2 route
+
+libgstplay-1.0 1.24.2 has no playbin selector (no USE_PLAYBIN env string; GstPlay
+always builds playbin3, so decodebin3). Avoiding decodebin3 would mean replacing
+GstPlay with a hand-built playbin: out of scope for a backend that only WPT uses.
+
+### Decision
+
+The media WPT tests that hit this stay marked flaky (OK/TIMEOUT/CRASH) citing these
+frames; no further GStreamer work. The seek-safety part (bounded seek wait,
+SeekLock::unlock, looping ShutdownThread) was split to stream/media-seek-safe
+(8314b3e4) and lands only if run26 shows its WPT crashes on the base side too.
