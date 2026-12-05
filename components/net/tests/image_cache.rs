@@ -859,7 +859,10 @@ fn test_add_svg_source_collision_is_not_reused() {
     let same_length = cache.add_svg_source_with_digest(origin.clone(), svg_of_size(30), &digest);
     assert_eq!(first.path(), digest);
     assert_ne!(first, second);
-    assert_ne!(second, same_length, "same length, different bytes: not reused either");
+    assert_ne!(
+        second, same_length,
+        "same length, different bytes: not reused either"
+    );
     for (url, size) in [(&first, 10), (&second, 20), (&same_length, 30)] {
         let image = wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
         assert_eq!(image.metadata.width, size, "{url} is its own source");
@@ -891,26 +894,41 @@ fn test_svg_sources_are_bounded_and_evicted() {
         wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
     }
     // A second user of the oldest: releasing one use leaves it in use.
-    assert_eq!(cache.add_svg_source(origin.clone(), svg_of_size(1)), urls[0]);
+    assert_eq!(
+        cache.add_svg_source(origin.clone(), svg_of_size(1)),
+        urls[0]
+    );
     for url in &urls {
         cache.release_svg_source(url, &origin);
     }
     // total - 1 released, so extra - 1 of them over the bound: the oldest go.
     assert!(!is_unknown(&cache, &urls[0]), "still in use once");
     for url in &urls[1..extra] {
-        assert!(is_unknown(&cache, url), "{url}: the oldest unused are evicted");
+        assert!(
+            is_unknown(&cache, url),
+            "{url}: the oldest unused are evicted"
+        );
     }
     for url in &urls[extra..] {
-        assert!(!is_unknown(&cache, url), "{url}: the newest unused are kept");
+        assert!(
+            !is_unknown(&cache, url),
+            "{url}: the newest unused are kept"
+        );
     }
     // Reused (out of the queue), the oldest released: exactly at the bound, nothing goes.
     let last = total - 1;
-    assert_eq!(cache.add_svg_source(origin.clone(), svg_of_size(total as u32)), urls[last]);
+    assert_eq!(
+        cache.add_svg_source(origin.clone(), svg_of_size(total as u32)),
+        urls[last]
+    );
     cache.release_svg_source(&urls[0], &origin);
     assert!(!is_unknown(&cache, &urls[extra]));
     // One more unused: over the bound again, the oldest kept one goes.
     cache.release_svg_source(&urls[last], &origin);
-    assert!(is_unknown(&cache, &urls[extra]), "the oldest kept one makes room");
+    assert!(
+        is_unknown(&cache, &urls[extra]),
+        "the oldest kept one makes room"
+    );
     assert!(!is_unknown(&cache, &urls[0]));
     assert!(!is_unknown(&cache, &urls[last]));
 }
@@ -923,14 +941,21 @@ fn test_svg_sources_byte_bound() {
     let origin = mock_origin();
     let padding = " ".repeat(MAX_UNUSED_SVG_SOURCE_BYTES / 3);
     let big = |n: u32| {
-        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}">{padding}</svg>"#)
-            .into_bytes()
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}">{padding}</svg>"#
+        )
+        .into_bytes()
     };
-    let urls: Vec<_> = (1..=4).map(|n| cache.add_svg_source(origin.clone(), big(n))).collect();
+    let urls: Vec<_> = (1..=4)
+        .map(|n| cache.add_svg_source(origin.clone(), big(n)))
+        .collect();
     for url in &urls {
         wait_for_svg_source(&cache, &key_receiver, url).expect("parsed");
         cache.release_svg_source(url, &origin);
     }
-    assert!(is_unknown(&cache, &urls[0]), "over the byte bound: the oldest goes");
+    assert!(
+        is_unknown(&cache, &urls[0]),
+        "over the byte bound: the oldest goes"
+    );
     assert!(!is_unknown(&cache, &urls[3]));
 }

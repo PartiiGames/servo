@@ -538,7 +538,10 @@ fn write_element_fast(writer: &mut FastXmlWriter, element: &Element, depth: usiz
     }
     {
         let attributes = element.attrs().borrow();
-        let values: Vec<_> = attributes.iter().map(|attribute| attribute.value()).collect();
+        let values: Vec<_> = attributes
+            .iter()
+            .map(|attribute| attribute.value())
+            .collect();
         writer.start_elem(
             element.namespace(),
             element.local_name(),
@@ -546,11 +549,7 @@ fn write_element_fast(writer: &mut FastXmlWriter, element: &Element, depth: usiz
                 .iter()
                 .zip(values.iter())
                 .map(|(attribute, value)| {
-                    (
-                        attribute.namespace(),
-                        &**attribute.local_name(),
-                        &***value,
-                    )
+                    (attribute.namespace(), &**attribute.local_name(), &***value)
                 }),
         );
     }
@@ -589,7 +588,8 @@ fn write_element_fast(writer: &mut FastXmlWriter, element: &Element, depth: usiz
 /// mismatch, and a count of the compared serializations at 1, 2, 4, 8, ...
 fn serialize_check_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("PARTII_SVG_SERIALIZE_CHECK").is_some_and(|v| v == "1"))
+    *ENABLED
+        .get_or_init(|| std::env::var_os("PARTII_SVG_SERIALIZE_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// Partii: an element's XML serialization (`IncludeNode`), through `serialize_xml_fast` when it

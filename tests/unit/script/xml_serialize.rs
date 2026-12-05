@@ -129,7 +129,11 @@ fn element(
         attributes: attributes
             .iter()
             .map(|(namespace, name, value)| {
-                (Namespace::from(*namespace), name.to_string(), value.to_string())
+                (
+                    Namespace::from(*namespace),
+                    name.to_string(),
+                    value.to_string(),
+                )
             })
             .collect(),
         children,
@@ -186,7 +190,10 @@ fn hand_picked_cases_match_xml5ever() {
         ],
     )]);
     // Siblings at the top level: an end tag with nothing open left.
-    assert_same(&[element(SVG, "a", &[], vec![]), element(XHTML, "b", &[], vec![])]);
+    assert_same(&[
+        element(SVG, "a", &[], vec![]),
+        element(XHTML, "b", &[], vec![]),
+    ]);
 }
 
 /// A small deterministic generator (xorshift64*), so failures reproduce.
@@ -210,29 +217,80 @@ impl Rng {
 
     fn string(&mut self) -> String {
         const PIECES: &[&str] = &[
-            "a", "Z", "0", " ", "\n", "\t", "&", "<", ">", "\"", "'", "&amp;", "&#x3C;", "é", "ß",
-            "日本", "😀", "\u{a0}", "]]>", "<![CDATA[", "-->", "<!--", "?>", "=", "/", "xmlns",
-            "#id", "url(#a)", "",
+            "a",
+            "Z",
+            "0",
+            " ",
+            "\n",
+            "\t",
+            "&",
+            "<",
+            ">",
+            "\"",
+            "'",
+            "&amp;",
+            "&#x3C;",
+            "é",
+            "ß",
+            "日本",
+            "😀",
+            "\u{a0}",
+            "]]>",
+            "<![CDATA[",
+            "-->",
+            "<!--",
+            "?>",
+            "=",
+            "/",
+            "xmlns",
+            "#id",
+            "url(#a)",
+            "",
         ];
         (0..self.below(7)).map(|_| self.pick(PIECES)).collect()
     }
 
     fn namespace(&mut self) -> Namespace {
-        Namespace::from(self.pick(&["", "", SVG, SVG, SVG, XHTML, XLINK, XMLNS, XML, MATHML, "urn:x"]))
+        Namespace::from(self.pick(&[
+            "", "", SVG, SVG, SVG, XHTML, XLINK, XMLNS, XML, MATHML, "urn:x",
+        ]))
     }
 
     fn item(&mut self, depth: usize) -> Item {
         match self.below(if depth > 4 { 4 } else { 9 }) {
             0 => Item::Text(self.string()),
             1 => Item::Comment(self.string()),
-            2 => Item::ProcessingInstruction(self.pick(&["xml-stylesheet", "pi", "é"]).into(), self.string()),
+            2 => Item::ProcessingInstruction(
+                self.pick(&["xml-stylesheet", "pi", "é"]).into(),
+                self.string(),
+            ),
             3 if self.below(4) == 0 => Item::Doctype(self.pick(&["svg", "html", ""]).into()),
             3 => Item::Text(self.string()),
             _ => {
-                let names = ["svg", "g", "rect", "text", "use", "foreignObject", "div", "br", "x-y", "é", "a"];
-                let attribute_names = ["x", "href", "xmlns", "xlink", "d", "style", "space", "data-ü", "class", "is"];
+                let names = [
+                    "svg",
+                    "g",
+                    "rect",
+                    "text",
+                    "use",
+                    "foreignObject",
+                    "div",
+                    "br",
+                    "x-y",
+                    "é",
+                    "a",
+                ];
+                let attribute_names = [
+                    "x", "href", "xmlns", "xlink", "d", "style", "space", "data-ü", "class", "is",
+                ];
                 let attributes = (0..self.below(5))
-                    .map(|_| (self.namespace(), self.pick(&attribute_names).to_string(), self.string()))
+                    .map(|_| {
+                        (
+                            self.namespace(),
+                            self.pick(&attribute_names).to_string(),
+                            self.string(),
+                        )
+                    })
                     .collect();
                 let children = (0..self.below(5)).map(|_| self.item(depth + 1)).collect();
                 Item::Element {

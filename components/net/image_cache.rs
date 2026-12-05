@@ -873,7 +873,8 @@ impl ImageCacheStore {
         for (id, size) in sizes {
             self.remove_rasterized_vector_image(&id, &size);
         }
-        self.svg_rasterization_task_store.remove_all_for_id(source.id);
+        self.svg_rasterization_task_store
+            .remove_all_for_id(source.id);
     }
 
     /// Partii: evict the oldest unused inline `<svg>` sources beyond the bounds.
@@ -1592,7 +1593,12 @@ impl ImageCacheImpl {
     /// Partii: `add_svg_source` with the source's digest (hex). The key is `partii-svg:<digest>`;
     /// it is reused only for exactly the same bytes (length, then bytes, compared). Another source
     /// under that key (a collision) gets the next free `partii-svg:<digest>~<n>` instead.
-    fn add_svg_source_under(&self, origin: ImmutableOrigin, source: Vec<u8>, digest: &str) -> ServoUrl {
+    fn add_svg_source_under(
+        &self,
+        origin: ImmutableOrigin,
+        source: Vec<u8>,
+        digest: &str,
+    ) -> ServoUrl {
         let mut store = self.store.lock();
         let mut attempt = 0u32;
         let (url, key) = loop {
@@ -1606,7 +1612,8 @@ impl ImageCacheImpl {
             let same = match store.svg_sources.get(&key) {
                 None => break (url, key),
                 Some(existing) => {
-                    existing.bytes.len() == source.len() && existing.bytes.as_slice() == source.as_slice()
+                    existing.bytes.len() == source.len() &&
+                        existing.bytes.as_slice() == source.as_slice()
                 },
             };
             if !same {
@@ -1673,7 +1680,9 @@ impl ImageCacheImpl {
                         cors_status: CorsStatus::Safe,
                     })
                 });
-            local_store.lock().handle_decoder(DecoderMsg { key: id, image });
+            local_store
+                .lock()
+                .handle_decoder(DecoderMsg { key: id, image });
         });
         url
     }
