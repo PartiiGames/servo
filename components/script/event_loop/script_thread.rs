@@ -305,6 +305,9 @@ pub struct ScriptThread {
     /// Partii (perf, 12-03, PARTII_RAF_GUARD=grid): the rAF callbacks last ran with no new renderer
     /// tick (the deferral timer or another rendering opportunity), not for a tick.
     animation_frame_off_tick: Cell<bool>,
+    /// Partii (perf, 12-06, PARTII_RAF_TRACE): when the deferral timer was asked to run the waiting
+    /// rAF callbacks, so the trace can log how late that wake-up came.
+    raf_deferral_due: Cell<Option<Instant>>,
     /// The deadline of the last idle period (requestIdleCallback): the next one starts after it.
     idle_period_end: Cell<Option<Instant>>,
     /// A wake-up timer is scheduled for this time, to start the next idle period.
@@ -993,6 +996,7 @@ impl ScriptThread {
                     animation_frame_tick: Default::default(),
                     last_animation_tick_time: Default::default(),
                     animation_frame_off_tick: Default::default(),
+                    raf_deferral_due: Default::default(),
                     idle_period_end: Default::default(),
                     idle_wake_at: Default::default(),
                     window_proxies: Default::default(),
@@ -1153,6 +1157,15 @@ impl ScriptThread {
         if raf_anchor_guard() {
             return since_last(frame_period().mul_f64(0.85));
         }
+        if raf_grid2_guard() {
+            // Grid2 (12-06): a new renderer tick is refused only within half a frame of the anchor
+            // (a second tick in one frame); the 0.85-frame rule is for the other rendering
+            // opportunities (the script's own timer, input, IPC), where the over-60 case came from.
+            // Grid's 0.85 rule on ticks turned one tick handled over a quarter frame late into a
+            // refused next tick and a late timer run (the Mac's missed slots, RAF-MAC 12-06).
+            let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
+            return since_last(frame_period().mul_f64(if new_tick { 0.5 } else { 0.85 }));
+        }
         if raf_grid_guard() {
             // A renderer tick after an off-tick run takes the grid back at half a frame, so a
             // timer-driven run never keeps refusing the ticks behind it (gate 3's lost tick).
@@ -1177,6 +1190,24 @@ impl ScriptThread {
     /// second at 60 fps), and a missed tick still gets the timer one frame after the anchor (gate
     /// 2's tick guard waited for the next tick: 33 ms frames on glitterfall).
     fn animation_frame_anchor(&self, now: Instant) -> Instant {
+        if raf_grid2_guard() {
+            // Grid2: a run at least 0.85 frame after the last anchor counts from the last grid
+            // point at or before `now` (last + k frames), so neither a late tick nor a late timer
+            // nor a slow frame moves the phase (grid anchored a run 1.25 frames or more late at
+            // `now`, off the grid). A run within 0.15 frame before its grid point counts from `now`
+            // (never from the future). A tick taken under 0.85 frame (after an off-tick run, or a
+            // second slot's tick) counts from `now`: the tick grid takes over. After a long pause
+            // (4 frames or more) the grid restarts at `now`.
+            let period = frame_period();
+            if let Some(last) = self.last_animation_frame_callbacks_time.get() {
+                let since = now.saturating_duration_since(last);
+                if since >= period.mul_f64(0.85) && since < period * 4 {
+                    let k = ((since.as_secs_f64() / period.as_secs_f64()).floor() as u32).max(1);
+                    return (last + period * k).min(now);
+                }
+            }
+            return now;
+        }
         if raf_grid_guard() {
             // Grid guard (PARTII_RAF_GUARD=grid): a run between 0.85 and 1.25 frames after the
             // last anchor counts from one frame after it, so neither a late tick (stamped when the
@@ -1212,6 +1243,38 @@ impl ScriptThread {
             }
         }
         now
+    }
+
+    /// Partii (PARTII_RAF_TRACE=1, perf 12-06): one stderr line per rendering update that has rAF
+    /// callbacks waiting: `RAFTRACE t_us <now since the first line> src tick|other since_us <since the
+    /// last anchor> tick_age_us <since the latest renderer tick was handled> run|refused
+    /// defer_late_us <how late a deferral wake-up came, or ->`. Read once per process; off by default.
+    fn raf_trace_line(&self, now: Instant, due: bool) {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let t0 = *T0.get_or_init(|| now);
+        let us = |d: Duration| d.as_micros();
+        let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
+        let since = self
+            .last_animation_frame_callbacks_time
+            .get()
+            .map_or("-".to_string(), |l| us(now.saturating_duration_since(l)).to_string());
+        let tick_age = self
+            .last_animation_tick_time
+            .get()
+            .map_or("-".to_string(), |t| us(now.saturating_duration_since(t)).to_string());
+        let late = self
+            .raf_deferral_due
+            .take()
+            .map_or("-".to_string(), |d| us(now.saturating_duration_since(d)).to_string());
+        eprintln!(
+            "RAFTRACE t_us {} src {} since_us {} tick_age_us {} {} defer_late_us {}",
+            us(now.saturating_duration_since(t0)),
+            if new_tick { "tick" } else { "other" },
+            since,
+            tick_age,
+            if due { "run" } else { "refused" },
+            late
+        );
     }
 
     /// Partii: tick guard on and a renderer tick came within the last 1.5 frames.
@@ -1369,6 +1432,9 @@ impl ScriptThread {
                 // > 14. For each doc of docs, run the animation frame callbacks for doc, passing
                 // > in the relative high resolution time given frameTimestamp and doc's
                 // > relevant global object as the timestamp.
+                if raf_trace() && document.has_active_request_animation_frame_callbacks() {
+                    self.raf_trace_line(now, animation_frame_due);
+                }
                 if animation_frame_due {
                     if document.has_active_request_animation_frame_callbacks() {
                         self.last_animation_frame_callbacks_time
@@ -1474,6 +1540,9 @@ impl ScriptThread {
                 .get()
                 .map(|last| last + frame_period())
                 .unwrap_or_else(Instant::now);
+            if raf_trace() {
+                self.raf_deferral_due.set(Some(due));
+            }
             self.schedule_update_the_rendering_timer_if_necessary(
                 due.saturating_duration_since(Instant::now()),
             );
@@ -5164,6 +5233,18 @@ fn raf_anchor_guard() -> bool {
 fn raf_grid_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid"))
+}
+
+/// Partii: PARTII_RAF_GUARD=grid2 (see `ScriptThread::animation_frame_due` and `animation_frame_anchor`).
+fn raf_grid2_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid2"))
+}
+
+/// Partii: PARTII_RAF_TRACE=1 (see `ScriptThread::raf_trace_line`).
+fn raf_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_TRACE").as_deref() == Ok("1"))
 }
 
 /// Partii: PARTII_RAF_GUARD=tick (see `ScriptThread::animation_frame_due`).

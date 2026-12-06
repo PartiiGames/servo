@@ -255,12 +255,10 @@ impl AnimationRefreshDriverObserver {
             return false;
         }
 
-        if let Err(error) =
-            self.constellation_sender
-                .send(EmbedderToConstellationMessage::TickAnimation(vec![
-                    webview_renderer.id,
-                ]))
-        {
+        if let Err(error) = send_tick(
+            &self.constellation_sender,
+            EmbedderToConstellationMessage::TickAnimation(vec![webview_renderer.id]),
+        ) {
             warn!("Sending tick to constellation failed ({error:?}).");
         }
 
@@ -286,12 +284,10 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
         }
 
         // Request new animation frames from all animating WebViews.
-        if let Err(error) =
-            self.constellation_sender
-                .send(EmbedderToConstellationMessage::TickAnimation(
-                    animating_webviews,
-                ))
-        {
+        if let Err(error) = send_tick(
+            &self.constellation_sender,
+            EmbedderToConstellationMessage::TickAnimation(animating_webviews),
+        ) {
             warn!("Sending tick to constellation failed ({error:?}).");
             return false;
         }
@@ -299,6 +295,71 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
         self.animating.set(true);
         true
     }
+}
+
+/// Partii (perf 12-06, TEST ONLY, inert unless the variable below is set): every animation tick
+/// reaches the constellation after a random delay of 0..J ms (uniform, fixed seed), as a tick a
+/// late paint carries would. Used to prove the rAF guard's behaviour under tick lateness on a
+/// headless node (harness/perf/raf-jitter-gate.txt). Set by
+/// `PARTII_TESTONLY_TICK_JITTER_MS_NEVER_IN_GAMES=<J>` (1..50); the name says it must never be set
+/// for a game, and the player prints a warning on stderr when it is. Ticks keep their order (one
+/// FIFO thread; each waits for its own deadline).
+fn tick_jitter_ms() -> u64 {
+    static J: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *J.get_or_init(|| {
+        let j = std::env::var("PARTII_TESTONLY_TICK_JITTER_MS_NEVER_IN_GAMES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|j| (1..=50).contains(j))
+            .unwrap_or(0);
+        if j > 0 {
+            eprintln!("WARNING: PARTII_TESTONLY_TICK_JITTER_MS_NEVER_IN_GAMES={j}: animation ticks are delayed 0-{j} ms on purpose (test only)");
+        }
+        j
+    })
+}
+
+type JitterItem = (Instant, Sender<EmbedderToConstellationMessage>, EmbedderToConstellationMessage);
+
+fn send_tick(
+    sender: &Sender<EmbedderToConstellationMessage>,
+    message: EmbedderToConstellationMessage,
+) -> Result<(), crossbeam_channel::SendError<EmbedderToConstellationMessage>> {
+    let j = tick_jitter_ms();
+    if j == 0 {
+        return sender.send(message);
+    }
+    static QUEUE: std::sync::OnceLock<Sender<JitterItem>> = std::sync::OnceLock::new();
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9e3779b97f4a7c15);
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::unbounded::<JitterItem>();
+        let _ = thread::Builder::new()
+            .name(String::from("TickJitterTestOnly"))
+            .spawn(move || {
+                while let Ok((at, to, msg)) = rx.recv() {
+                    let now = Instant::now();
+                    if at > now {
+                        thread::sleep(at - now);
+                    }
+                    if to.send(msg).is_err() {
+                        return;
+                    }
+                }
+            });
+        tx
+    });
+    // xorshift64: a fixed sequence per process, so arms see the same delay pattern.
+    let mut x = SEED.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    SEED.store(x, Ordering::Relaxed);
+    let delay = Duration::from_micros(x % (j * 1000 + 1));
+    if let Err(e) = queue.send((Instant::now() + delay, sender.clone(), message)) {
+        let (_, _, message) = e.into_inner();
+        return sender.send(message);
+    }
+    Ok(())
 }
 
 enum TimerThreadMessage {
