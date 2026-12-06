@@ -308,6 +308,9 @@ pub struct ScriptThread {
     /// Partii (perf, 12-06, PARTII_RAF_TRACE): when the deferral timer was asked to run the waiting
     /// rAF callbacks, so the trace can log how late that wake-up came.
     raf_deferral_due: Cell<Option<Instant>>,
+    /// Partii (PARTII_RAF_GUARD=grid3): the punctual deferral waker's queue (started on first use).
+    #[no_trace]
+    raf_waker: std::cell::OnceCell<crossbeam_channel::Sender<Instant>>,
     /// The deadline of the last idle period (requestIdleCallback): the next one starts after it.
     idle_period_end: Cell<Option<Instant>>,
     /// A wake-up timer is scheduled for this time, to start the next idle period.
@@ -997,6 +1000,7 @@ impl ScriptThread {
                     last_animation_tick_time: Default::default(),
                     animation_frame_off_tick: Default::default(),
                     raf_deferral_due: Default::default(),
+                    raf_waker: Default::default(),
                     idle_period_end: Default::default(),
                     idle_wake_at: Default::default(),
                     window_proxies: Default::default(),
@@ -1157,18 +1161,10 @@ impl ScriptThread {
         if raf_anchor_guard() {
             return since_last(frame_period().mul_f64(0.85));
         }
-        if raf_grid2_guard() {
-            // Grid2 (12-06): a new renderer tick is refused only within half a frame of the anchor
-            // (a second tick in one frame); the 0.85-frame rule is for the other rendering
-            // opportunities (the script's own timer, input, IPC), where the over-60 case came from.
-            // Grid's 0.85 rule on ticks turned one tick handled over a quarter frame late into a
-            // refused next tick and a late timer run (the Mac's missed slots, RAF-MAC 12-06).
-            let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
-            return since_last(frame_period().mul_f64(if new_tick { 0.5 } else { 0.85 }));
-        }
-        if raf_grid_guard() {
-            // A renderer tick after an off-tick run takes the grid back at half a frame, so a
-            // timer-driven run never keeps refusing the ticks behind it (gate 3's lost tick).
+        if raf_grid3_guard() || raf_grid_guard() {
+            // Grid and grid3: a renderer tick after an off-tick run takes the grid back at half a
+            // frame, so a timer-driven run never keeps refusing the ticks behind it (gate 3's lost
+            // tick); otherwise 0.85 frame (the over-60 cap).
             let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
             let frac = if new_tick && self.animation_frame_off_tick.get() { 0.5 } else { 0.85 };
             return since_last(frame_period().mul_f64(frac));
@@ -1190,14 +1186,17 @@ impl ScriptThread {
     /// second at 60 fps), and a missed tick still gets the timer one frame after the anchor (gate
     /// 2's tick guard waited for the next tick: 33 ms frames on glitterfall).
     fn animation_frame_anchor(&self, now: Instant) -> Instant {
-        if raf_grid2_guard() {
-            // Grid2: a run at least 0.85 frame after the last anchor counts from the last grid
+        if raf_grid3_guard() {
+            self.animation_frame_off_tick
+                .set(self.animation_ticks.get() == self.animation_frame_tick.get());
+            // Grid3 (i): a run at least 0.85 frame after the last anchor counts from the last grid
             // point at or before `now` (last + k frames), so neither a late tick nor a late timer
             // nor a slow frame moves the phase (grid anchored a run 1.25 frames or more late at
             // `now`, off the grid). A run within 0.15 frame before its grid point counts from `now`
-            // (never from the future). A tick taken under 0.85 frame (after an off-tick run, or a
-            // second slot's tick) counts from `now`: the tick grid takes over. After a long pause
-            // (4 frames or more) the grid restarts at `now`.
+            // (never from the future). A tick taken under 0.85 frame (after an off-tick run) counts
+            // from `now`: the tick grid takes over. After a long pause (4 frames or more) the grid
+            // restarts at `now`. (grid2, 12-06, also took any tick at 0.5 frame: retired, it pulled
+            // frames in under tick jitter, boat raf-jitter 12-06.)
             let period = frame_period();
             if let Some(last) = self.last_animation_frame_callbacks_time.get() {
                 let since = now.saturating_duration_since(last);
@@ -1243,6 +1242,32 @@ impl ScriptThread {
             }
         }
         now
+    }
+
+    /// Partii (PARTII_RAF_GUARD=grid3): wake this thread at `due` from a helper thread that macOS
+    /// does not coalesce (time-constraint policy), so the deferred rAF runs on its frame.
+    fn raf_punctual_wake(&self, due: Instant) {
+        let waker = self.raf_waker.get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::unbounded::<Instant>();
+            let wake = self.senders.self_sender.clone();
+            let _ = thread::Builder::new()
+                .name(String::from("RafDeferralWaker"))
+                .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    raf_waker_realtime(frame_period());
+                    while let Ok(at) = rx.recv() {
+                        let now = Instant::now();
+                        if at > now {
+                            thread::sleep(at - now);
+                        }
+                        if wake.send(MainThreadScriptMsg::Inactive).is_err() {
+                            return;
+                        }
+                    }
+                });
+            tx
+        });
+        let _ = waker.send(due);
     }
 
     /// Partii (PARTII_RAF_TRACE=1, perf 12-06): one stderr line per rendering update that has rAF
@@ -1543,8 +1568,22 @@ impl ScriptThread {
             if raf_trace() {
                 self.raf_deferral_due.set(Some(due));
             }
+            if raf_grid3_guard() {
+                // Grid3 (iii): the deferral wakes the script thread on time. Its own timed wait
+                // (select_deadline) is an ordinary timed wait, which macOS coalesces and wakes
+                // late; a helper thread (time-constraint policy on macOS, like PaintTimerThread
+                // under PARTII_FRAME_TIMER) sleeps to `due` and wakes this thread with a no-op
+                // message, and the timer below is then already due.
+                self.schedule_update_the_rendering_timer_if_necessary(
+                    due.saturating_duration_since(Instant::now()),
+                );
+                self.raf_punctual_wake(due);
+                return;
+            }
+            // Test only (PARTII_TESTONLY_DEFER_LATE_MS_NEVER_IN_GAMES): the ordinary timer wakes
+            // up to L ms late, as macOS's coalesced timed waits do.
             self.schedule_update_the_rendering_timer_if_necessary(
-                due.saturating_duration_since(Instant::now()),
+                due.saturating_duration_since(Instant::now()) + testonly_defer_late(),
             );
             return;
         }
@@ -5235,10 +5274,97 @@ fn raf_grid_guard() -> bool {
     *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid"))
 }
 
-/// Partii: PARTII_RAF_GUARD=grid2 (see `ScriptThread::animation_frame_due` and `animation_frame_anchor`).
-fn raf_grid2_guard() -> bool {
+/// Partii: PARTII_RAF_GUARD=grid3 (see `ScriptThread::animation_frame_anchor` and
+/// `maybe_schedule_rendering_opportunity_after_ipc_message`): grid's tick rule, the phase-keeping
+/// anchor, the punctual deferral wake. (grid2 is retired, 12-06.)
+fn raf_grid3_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid2"))
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid3"))
+}
+
+/// Partii (perf 12-06, TEST ONLY, inert unless set): `PARTII_TESTONLY_DEFER_LATE_MS_NEVER_IN_GAMES=<L>`
+/// (1..50) adds a uniform 0..L ms (fixed seed) to the ordinary deferral timer of waiting rAF
+/// callbacks, as macOS's coalesced timed waits wake late; the name says it must never be set for a
+/// game, and the player warns on stderr when it is. Grid3's punctual wake is not delayed (that is
+/// the point of it). harness/perf/raf-late-gate.txt.
+fn testonly_defer_late() -> Duration {
+    static L: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x2545f4914f6cdd1d);
+    let l = *L.get_or_init(|| {
+        let l = std::env::var("PARTII_TESTONLY_DEFER_LATE_MS_NEVER_IN_GAMES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|l| (1..=50).contains(l))
+            .unwrap_or(0);
+        if l > 0 {
+            eprintln!("WARNING: PARTII_TESTONLY_DEFER_LATE_MS_NEVER_IN_GAMES={l}: rAF deferral timers wake 0-{l} ms late on purpose (test only)");
+        }
+        l
+    });
+    if l == 0 {
+        return Duration::ZERO;
+    }
+    let mut x = SEED.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    SEED.store(x, Ordering::Relaxed);
+    Duration::from_micros(x % (l * 1000 + 1))
+}
+
+/// The time-constraint policy for RafDeferralWaker (as PaintTimerThread's under PARTII_FRAME_TIMER):
+/// period one frame, 0.5 ms of compute, 1 ms constraint, preemptible. A refusal is logged.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn raf_waker_realtime(period: Duration) {
+    #[repr(C)]
+    struct TimeConstraint {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_thread_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn mach_task_self() -> u32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn thread_policy_set(thread: u32, flavor: i32, info: *mut i32, count: u32) -> i32;
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
+    // SAFETY: mach calls on this thread's own port with a correctly sized, initialised struct; the
+    // port reference mach_thread_self adds is released after use.
+    unsafe {
+        let mut tb = Timebase::default();
+        mach_timebase_info(&mut tb);
+        let ticks = |d: Duration| -> u32 {
+            ((d.as_nanos() as u64).saturating_mul(tb.denom.max(1) as u64) / tb.numer.max(1) as u64)
+                .min(u32::MAX as u64) as u32
+        };
+        let thread = mach_thread_self();
+        let mut policy = TimeConstraint {
+            period: ticks(period),
+            computation: ticks(Duration::from_micros(500)),
+            constraint: ticks(Duration::from_micros(1000)),
+            preemptible: 1,
+        };
+        let rc = thread_policy_set(
+            thread,
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy as *mut TimeConstraint as *mut i32,
+            4,
+        );
+        mach_port_deallocate(mach_task_self(), thread);
+        if rc != 0 {
+            log::warn!("RafDeferralWaker: realtime policy refused (thread_policy_set {rc})");
+        }
+    }
 }
 
 /// Partii: PARTII_RAF_TRACE=1 (see `ScriptThread::raf_trace_line`).
