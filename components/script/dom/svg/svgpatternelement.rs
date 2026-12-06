@@ -3,20 +3,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix};
+use html5ever::{LocalName, Prefix, local_name};
+use js::context::JSContext;
 use js::rust::HandleObject;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGPatternElementBinding::SVGPatternElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedtransformlist::SVGAnimatedTransformList;
 use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGPatternElement {
     svgelement: SVGElement,
+    pattern_transform: MutNullableDom<SVGAnimatedTransformList>,
 }
 
 impl SVGPatternElement {
@@ -32,6 +36,7 @@ impl SVGPatternElement {
                 prefix,
                 document,
             ),
+            pattern_transform: Default::default(),
         }
     }
 
@@ -50,6 +55,15 @@ impl SVGPatternElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGPatternElementMethods<crate::DomTypeHolder> for SVGPatternElement {
+    /// <https://svgwg.org/svg2-draft/pservers.html#__svg__SVGPatternElement__patternTransform>
+    fn PatternTransform(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedTransformList> {
+        self.pattern_transform.or_init(|| {
+            SVGAnimatedTransformList::new(cx, self.upcast(), local_name!("patternTransform"))
+        })
     }
 }
 

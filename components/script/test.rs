@@ -83,6 +83,10 @@ pub mod srcset {
     pub use crate::dom::srcset::{Descriptor, ImageSource, parse_a_srcset_attribute};
 }
 
+pub mod svgtransform {
+    pub use crate::dom::svg::svgtransform::{TransformKind, TransformValue};
+}
+
 pub mod timeranges {
     pub use crate::dom::timeranges::TimeRangesContainer;
 }
@@ -104,4 +108,8 @@ pub mod encoding_detection {
 pub mod unminify {
     pub use crate::dom::html::htmlscriptelement::substitute_with_local_script;
     pub use crate::unminify::create_output_file;
+}
+
+pub mod xml_serialize {
+    pub use crate::dom::servoparser::html::FastXmlWriter;
 }

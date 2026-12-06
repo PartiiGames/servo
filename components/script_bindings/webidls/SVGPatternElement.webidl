@@ -7,7 +7,7 @@
 interface SVGPatternElement : SVGElement {
   //[SameObject] readonly attribute SVGAnimatedEnumeration patternUnits;
   //[SameObject] readonly attribute SVGAnimatedEnumeration patternContentUnits;
-  //[SameObject] readonly attribute SVGAnimatedTransformList patternTransform;
+  [SameObject] readonly attribute SVGAnimatedTransformList patternTransform;
   //[SameObject] readonly attribute SVGAnimatedLength x;
   //[SameObject] readonly attribute SVGAnimatedLength y;
   //[SameObject] readonly attribute SVGAnimatedLength width;

@@ -33,9 +33,10 @@ use js::typedarray::{
     TypedArrayElement, TypedArrayElementCreator,
 };
 
-use crate::codegen::GenericUnionTypes::{
-    ArrayBufferViewOrArrayBuffer, MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
-};
+use crate::codegen::GenericUnionTypes::ArrayBufferViewOrArrayBuffer;
+// Generated only from the WebGL IDL (`[AllowShared] BufferSource`).
+#[cfg(feature = "webgl")]
+use crate::codegen::GenericUnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer;
 use crate::error::{Error, Fallible};
 use crate::trace::RootedTraceableBox;
 
@@ -170,6 +171,7 @@ impl BufferSourceBytes for ArrayBufferViewOrArrayBuffer {
     }
 }
 
+#[cfg(feature = "webgl")]
 impl BufferSourceBytes for MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer {
     fn bytes<'a>(&'a self, no_gc: &'a NoGC) -> &'a [u8] {
         match self {
@@ -367,6 +369,15 @@ where
         HeapBufferSource {
             buffer_source: BufferSource::ArrayBufferView(Heap::boxed(std::ptr::null_mut())),
             phantom: PhantomData,
+        }
+    }
+
+    /// The underlying ArrayBuffer or ArrayBufferView object (null if not initialized).
+    pub fn get_object(&self) -> *mut JSObject {
+        match &self.buffer_source {
+            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
+                buffer.get()
+            },
         }
     }
 

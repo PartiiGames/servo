@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use atomic_refcell::AtomicRefCell;
-use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -20,12 +19,17 @@ use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
+use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::dommatrix::DOMMatrix;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::iterators::ShadowIncluding;
@@ -33,16 +37,19 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::servoparser::html::serialize_xml_checked;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svgtransform::{SVGTransform, TransformValue};
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
     uuid: Uuid,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // The key of the XML source of the subtree rooted at this SVG element in the image cache
+    // (Partii: a short `partii-svg:` URL named after the source, see `serialize_and_cache_subtree`;
+    // it was a base64 `data:` URL of the whole source). This is cached to avoid recomputation on
+    // each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
     /// Partii: the element's CSS `color` when it was serialized; the serialized root carries
@@ -83,6 +90,92 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        // Partii: serialized again without an invalidation (its `color` changed): the image cache
+        // source of the previous serialization is released first.
+        if let Some(Ok(previous)) = self.cached_serialized_data_url.borrow_mut().take() {
+            let owner_window = self.owner_window();
+            owner_window
+                .image_cache()
+                .release_svg_source(&previous, owner_window.origin().immutable());
+        }
+
+        // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
+        // its root the element's CSS `color`.
+        let color = self
+            .upcast::<Element>()
+            .style_without_reflow()
+            .map(|style| style.get_inherited_text().color);
+        *self.serialized_color.borrow_mut() = color;
+
+        let xml_source = match self.serialize_without_clone(color) {
+            Some(xml_source) => Ok(xml_source),
+            None => self.serialize_clone(cx, color),
+        };
+        let Ok(xml_source) = xml_source else {
+            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            return;
+        };
+
+        // Partii (MotionMark step 2b): the source goes to the image cache as bytes, instead of a
+        // base64 `data:` URL of the whole source that was then parsed as a URL, hashed as a cache
+        // key, fetched and base64-decoded again. The cache names it (`partii-svg:<SHA-256>`):
+        // like the `data:` URL, the same source is the same key and a changed one a new key.
+        let owner_window = self.owner_window();
+        let origin = owner_window.origin().immutable().clone();
+        let url = owner_window
+            .image_cache()
+            .add_svg_source(origin, xml_source.into_bytes());
+        *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
+    }
+
+    /// Serialize the live subtree when it needs no rewriting: no `<use>` to inline and no
+    /// `color` attribute on the root to replace. Cloning the subtree first was the larger
+    /// part of the cost (new nodes and reflectors, then GC tracing them). Returns `None`
+    /// when the clone path is needed.
+    fn serialize_without_clone(&self, color: Option<AbsoluteColor>) -> Option<String> {
+        let element = self.upcast::<Element>();
+        if element.has_attribute(&local_name!("color")) {
+            return None;
+        }
+        let node = self.upcast::<Node>();
+        if node.traverse_preorder(ShadowIncluding::No).any(|node| {
+            node.downcast::<Element>()
+                .is_some_and(|element| element.local_name() == &local_name!("use"))
+        }) {
+            return None;
+        }
+        // Partii (MotionMark step 2d): the same bytes as `Node::xml_serialize`, written directly.
+        let xml_source = serialize_xml_checked(element)?;
+        let Some(color) = color else {
+            return Some(xml_source);
+        };
+        // Add the color attribute to the root start tag, as the clone path does with
+        // `set_attribute`. Only for an unprefixed root tag; anything else takes the clone path.
+        if !xml_source.starts_with("<svg") ||
+            !matches!(xml_source.as_bytes().get(4), Some(b' ' | b'>' | b'/'))
+        {
+            return None;
+        }
+        let value = color
+            .to_css_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;");
+        let mut with_color = String::with_capacity(xml_source.len() + value.len() + 9);
+        with_color.push_str("<svg color=\"");
+        with_color.push_str(&value);
+        with_color.push('"');
+        with_color.push_str(&xml_source[4..]);
+        Some(with_color)
+    }
+
+    /// Clone the subtree, inline `<use>` references into the clone, set the root's `color`
+    /// and serialize the clone.
+    fn serialize_clone(
+        &self,
+        cx: &mut JSContext,
+        color: Option<AbsoluteColor>,
+    ) -> Result<String, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -97,19 +190,11 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return Err(());
         }
 
         self.process_use_elements(cx, &cloned_node);
 
-        // Partii: the SVG is rasterized on its own, where `currentColor` would be black; give
-        // its root the element's CSS `color`.
-        let color = self
-            .upcast::<Element>()
-            .style_without_reflow()
-            .map(|style| style.get_inherited_text().color);
-        *self.serialized_color.borrow_mut() = color;
         if let (Some(color), Some(root)) = (color, cloned_node.downcast::<Element>()) {
             root.set_attribute(
                 cx,
@@ -118,18 +203,14 @@ impl SVGSVGElement {
             );
         }
 
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+        let xml_source = match cloned_node.downcast::<Element>() {
+            Some(root) => serialize_xml_checked(root),
+            None => cloned_node
+                .xml_serialize(TraversalScope::IncludeNode)
+                .ok()
+                .map(Into::into),
         };
-
-        let xml_source: String = xml_source.into();
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        xml_source.ok_or(())
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -185,22 +266,55 @@ impl SVGSVGElement {
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    /// Whether a serialization (or a failed attempt) is cached, i.e. there is something
+    /// for `invalidate_cached_serialized_subtree_and_rasterization_result` to drop.
+    pub(crate) fn has_cached_serialization(&self) -> bool {
+        self.cached_serialized_data_url.borrow().is_some()
+    }
+
+    pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(
+        &self,
+        no_gc: &NoGC,
+    ) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
             .evict_rasterized_image(&self.uuid);
         if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
             owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+            owner_window
+                .image_cache()
+                .release_svg_source(url, owner_window.origin().immutable());
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+}
+
+impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGMatrix>
+    fn CreateSVGMatrix(&self, cx: &mut JSContext) -> DomRoot<DOMMatrix> {
+        DOMMatrix::new(
+            cx,
+            &self.global(),
+            true,
+            euclid::default::Transform3D::identity(),
+        )
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransform>
+    fn CreateSVGTransform(&self, cx: &mut JSContext) -> DomRoot<SVGTransform> {
+        SVGTransform::new(cx, &self.owner_window(), TransformValue::identity())
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransformFromMatrix>
+    fn CreateSVGTransformFromMatrix(
+        &self,
+        cx: &mut JSContext,
+        matrix: &DOMMatrix2DInit,
+    ) -> Fallible<DomRoot<SVGTransform>> {
+        SVGTransform::from_matrix_init(cx, &self.owner_window(), matrix)
     }
 }
 

@@ -8264,6 +8264,71 @@
      ]
     ],
     "svg": {
+     "svg-current-color.html": [
+      "7a2ea5adc5f9a0576a3266d336241e588669fbcf",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-current-color-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "svg-redraw-defs-stop-color.html": [
+      "c1bf847e6f2edcb417b6201f974b29a1c99d44c6",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-redraw-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "svg-redraw-nested-insert.html": [
+      "1a961bf3ac86d89534d83afb3a81a924a1bbafe6",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-redraw-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "svg-redraw-nested-transform-api.html": [
+      "88fb7c2b5ff4cb26e25f2c852ab01b82a2fb45b2",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-redraw-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "svg-redraw-nested-transform.html": [
+      "98a0ea028b768c95fdabb26eef7fb968ffa591f8",
+      [
+       null,
+       [
+        [
+         "/_mozilla/mozilla/svg/svg-redraw-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
      "svg-relative-units.html": [
       "8d203b11fd9ba54d547cd9668c06c1a196836e47",
       [
@@ -11290,6 +11355,14 @@
      []
     ],
     "svg": {
+     "svg-current-color-ref.html": [
+      "44d9db97d63cc3071f871053993b77a4f0bec0b2",
+      []
+     ],
+     "svg-redraw-ref.html": [
+      "ab4f51b3e0e01e88b14f14d8b5002e94a0bb32fe",
+      []
+     ],
      "svg-ref.html": [
       "5ea92e454f1eb68b5705408bd144a81126a909eb",
       []
@@ -13940,6 +14013,13 @@
        null,
        {}
       ]
+     ],
+     "imagedata-data-identity.html": [
+      "930e3335c8ce472cb9a304b8aeaca909d2f50d53",
+      [
+       null,
+       {}
+      ]
      ]
     },
     "canvas-oversize-serialization.html": [
@@ -15272,6 +15352,15 @@
       {}
      ]
     ],
+    "svg": {
+     "svg-transform-list-sync.html": [
+      "33051985148762df4de6993ab7aabbad44d95ccc",
+      [
+       null,
+       {}
+      ]
+     ]
+    },
     "svg-content-event-handler.html": [
      "651dd8563e059da447fab9aebb8c257c812afaf0",
      [

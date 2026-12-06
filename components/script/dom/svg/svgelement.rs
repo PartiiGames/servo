@@ -31,7 +31,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -85,11 +85,38 @@ impl SVGElement {
     fn as_element(&self) -> &Element {
         self.upcast::<Element>()
     }
+
+    /// Partii: inline SVG is drawn from a serialization of each `<svg>` subtree, cached on
+    /// that `<svg>` (SVGSVGElement::serialize_and_cache_subtree). A change to an attribute or
+    /// the children of an element inside it (a gradient's `gradientTransform` written by
+    /// SVGTransformList, a path's `transform`, a `<stop>` added to a gradient) must drop
+    /// that cache, or the old picture stays on screen. Each `<svg>` handles changes to
+    /// itself and its own child list; this covers the elements below.
+    fn invalidate_enclosing_svg_serializations(&self, cx: &mut JSContext) {
+        let svgs: Vec<DomRoot<SVGSVGElement>> = self
+            .upcast::<Node>()
+            .ancestors()
+            .filter_map(DomRoot::downcast::<SVGSVGElement>)
+            // Nothing to drop until it has been serialized, or again since the last drop:
+            // keeps tree building and repeated changes from touching the image caches.
+            .filter(|svg| svg.has_cached_serialization())
+            .collect();
+        for svg in svgs {
+            svg.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
+    }
 }
 
 impl VirtualMethods for SVGElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.as_element() as &dyn VirtualMethods)
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(super_type) = self.super_type() {
+            super_type.children_changed(cx, mutation);
+        }
+        self.invalidate_enclosing_svg_serializations(cx);
     }
 
     fn attribute_mutated(
@@ -101,6 +128,7 @@ impl VirtualMethods for SVGElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+        self.invalidate_enclosing_svg_serializations(cx);
         let element = self.as_element();
         if let (&local_name!("nonce"), mutation) = (attr.local_name(), mutation) {
             match mutation {

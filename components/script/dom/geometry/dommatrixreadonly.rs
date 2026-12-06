@@ -697,7 +697,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         ty: f64,
         tz: f64,
     ) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).TranslateSelf(tx, ty, tz)
+        DOMMatrix::from_readonly(&self.global(), self, cx).TranslateSelf(cx, tx, ty, tz)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-scale>
@@ -712,7 +712,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         originZ: f64,
     ) -> DomRoot<DOMMatrix> {
         DOMMatrix::from_readonly(&self.global(), self, cx)
-            .ScaleSelf(scaleX, scaleY, scaleZ, originX, originY, originZ)
+            .ScaleSelf(cx, scaleX, scaleY, scaleZ, originX, originY, originZ)
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-dommatrixreadonly-scalenonuniform>
@@ -723,6 +723,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         scaleY: f64,
     ) -> DomRoot<DOMMatrix> {
         DOMMatrix::from_readonly(&self.global(), self, cx).ScaleSelf(
+            cx,
             scaleX,
             Some(scaleY),
             1.0,
@@ -742,7 +743,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         originZ: f64,
     ) -> DomRoot<DOMMatrix> {
         DOMMatrix::from_readonly(&self.global(), self, cx)
-            .Scale3dSelf(scale, originX, originY, originZ)
+            .Scale3dSelf(cx, scale, originX, originY, originZ)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-rotate>
@@ -753,7 +754,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         rotY: Option<f64>,
         rotZ: Option<f64>,
     ) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).RotateSelf(rotX, rotY, rotZ)
+        DOMMatrix::from_readonly(&self.global(), self, cx).RotateSelf(cx, rotX, rotY, rotZ)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-rotatefromvector>
@@ -763,7 +764,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         x: f64,
         y: f64,
     ) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).RotateFromVectorSelf(x, y)
+        DOMMatrix::from_readonly(&self.global(), self, cx).RotateFromVectorSelf(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-rotateaxisangle>
@@ -775,17 +776,17 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         z: f64,
         angle: f64,
     ) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).RotateAxisAngleSelf(x, y, z, angle)
+        DOMMatrix::from_readonly(&self.global(), self, cx).RotateAxisAngleSelf(cx, x, y, z, angle)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-skewx>
     fn SkewX(&self, cx: &mut js::context::JSContext, sx: f64) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).SkewXSelf(sx)
+        DOMMatrix::from_readonly(&self.global(), self, cx).SkewXSelf(cx, sx)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-skewy>
     fn SkewY(&self, cx: &mut js::context::JSContext, sy: f64) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).SkewYSelf(sy)
+        DOMMatrix::from_readonly(&self.global(), self, cx).SkewYSelf(cx, sy)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-multiply>
@@ -794,7 +795,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         cx: &mut js::context::JSContext,
         other: &DOMMatrixInit,
     ) -> Fallible<DomRoot<DOMMatrix>> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).MultiplySelf(other)
+        DOMMatrix::from_readonly(&self.global(), self, cx).MultiplySelf(cx, other)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-flipx>
@@ -819,7 +820,7 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-inverse>
     fn Inverse(&self, cx: &mut js::context::JSContext) -> DomRoot<DOMMatrix> {
-        DOMMatrix::from_readonly(&self.global(), self, cx).InvertSelf()
+        DOMMatrix::from_readonly(&self.global(), self, cx).InvertSelf(cx)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-transformpoint>

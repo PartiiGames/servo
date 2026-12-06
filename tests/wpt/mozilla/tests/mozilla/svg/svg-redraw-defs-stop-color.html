@@ -1,0 +1,25 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Inline SVG redraws after a stop-color change in defs</title>
+<link rel="match" href="svg-redraw-ref.html">
+<meta name="assert" content="A change deep inside an inline svg after its first draw must invalidate the cached picture and redraw.">
+<style>body { margin: 0 }</style>
+<svg width="300" height="100" xmlns="http://www.w3.org/2000/svg">
+  <defs><linearGradient id="g"><stop id="s1" offset="0" stop-color="red"/><stop id="s2" offset="1" stop-color="red"/></linearGradient></defs>
+  <rect x="0" y="0" width="100" height="100" fill="url(#g)"/>
+  <rect x="100" y="0" width="100" height="100" fill="green"/>
+  <g><g><rect x="200" y="0" width="100" height="100" fill="green"/></g></g>
+</svg>
+<script>
+  // Change the svg only after it has been drawn once (load + two frames), then wait two
+  // more frames before the screenshot. Regression test for the stale-picture bug: only
+  // attributes of the <svg> element itself and its direct children used to invalidate it.
+  function frames(n, f) { n ? requestAnimationFrame(() => frames(n - 1, f)) : f(); }
+  addEventListener("load", () => frames(2, () => {
+    document.getElementById("s1").setAttribute("stop-color", "green");
+    document.getElementById("s2").setAttribute("stop-color", "green");
+    frames(2, () => document.documentElement.classList.remove("reftest-wait"));
+  }));
+</script>
+</html>

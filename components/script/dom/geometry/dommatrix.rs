@@ -21,18 +21,23 @@ use crate::dom::bindings::codegen::UnionTypes::StringOrUnrestrictedDoubleSequenc
 use crate::dom::bindings::error;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::serializable::Serializable;
 use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::dommatrixreadonly::{
     DOMMatrixReadOnly, dommatrixinit_to_matrix, entries_to_matrix, transform_to_matrix,
 };
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::svg::svgtransform::SVGTransform;
 use crate::dom::window::Window;
 
 #[dom_struct]
 pub(crate) struct DOMMatrix {
     parent: DOMMatrixReadOnly,
+    /// Partii: the `SVGTransform` whose `matrix` this is, if any. Changing this matrix
+    /// changes that transform (and, through its list, the reflected attribute).
+    /// <https://svgwg.org/svg2-draft/coords.html#TransformMatrixObject>
+    svg_transform: MutNullableDom<SVGTransform>,
 }
 
 #[expect(non_snake_case)]
@@ -61,6 +66,20 @@ impl DOMMatrix {
     pub(crate) fn new_inherited(is2D: bool, matrix: Transform3D<f64>) -> Self {
         DOMMatrix {
             parent: DOMMatrixReadOnly::new_inherited(is2D, matrix),
+            svg_transform: Default::default(),
+        }
+    }
+
+    /// Makes this the `matrix` object of `transform` (an `SVGTransform`'s matrix object).
+    pub(crate) fn set_svg_transform(&self, transform: &SVGTransform) {
+        self.svg_transform.set(Some(transform));
+    }
+
+    /// After a change made through this object: tell the `SVGTransform` it belongs to.
+    fn notify_svg_transform(&self, cx: &mut JSContext) {
+        if let Some(transform) = self.svg_transform.get() {
+            let matrix = *self.parent.matrix();
+            transform.matrix_changed(cx, &matrix);
         }
     }
 
@@ -161,8 +180,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m11>
-    fn SetM11(&self, value: f64) {
+    fn SetM11(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m11(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m12>
@@ -171,8 +191,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m12>
-    fn SetM12(&self, value: f64) {
+    fn SetM12(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m12(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m13>
@@ -181,8 +202,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m13>
-    fn SetM13(&self, value: f64) {
+    fn SetM13(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m13(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m14>
@@ -191,8 +213,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m14>
-    fn SetM14(&self, value: f64) {
+    fn SetM14(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m14(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m21>
@@ -201,8 +224,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m21>
-    fn SetM21(&self, value: f64) {
+    fn SetM21(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m21(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m22>
@@ -211,8 +235,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m22>
-    fn SetM22(&self, value: f64) {
+    fn SetM22(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m22(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m23>
@@ -221,8 +246,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m23>
-    fn SetM23(&self, value: f64) {
+    fn SetM23(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m23(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m24>
@@ -231,8 +257,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m24>
-    fn SetM24(&self, value: f64) {
+    fn SetM24(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m24(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m31>
@@ -241,8 +268,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m31>
-    fn SetM31(&self, value: f64) {
+    fn SetM31(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m31(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m32>
@@ -251,8 +279,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m32>
-    fn SetM32(&self, value: f64) {
+    fn SetM32(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m32(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m33>
@@ -261,8 +290,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m33>
-    fn SetM33(&self, value: f64) {
+    fn SetM33(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m33(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m34>
@@ -271,8 +301,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m34>
-    fn SetM34(&self, value: f64) {
+    fn SetM34(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m34(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m41>
@@ -281,8 +312,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m41>
-    fn SetM41(&self, value: f64) {
+    fn SetM41(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m41(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m42>
@@ -291,8 +323,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m42>
-    fn SetM42(&self, value: f64) {
+    fn SetM42(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m42(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m43>
@@ -301,8 +334,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m43>
-    fn SetM43(&self, value: f64) {
+    fn SetM43(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m43(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m44>
@@ -311,8 +345,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-m44>
-    fn SetM44(&self, value: f64) {
+    fn SetM44(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m44(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-a>
@@ -321,8 +356,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-a>
-    fn SetA(&self, value: f64) {
+    fn SetA(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m11(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-b>
@@ -331,8 +367,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-b>
-    fn SetB(&self, value: f64) {
+    fn SetB(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m12(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-c>
@@ -341,8 +378,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-c>
-    fn SetC(&self, value: f64) {
+    fn SetC(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m21(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-d>
@@ -351,8 +389,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-d>
-    fn SetD(&self, value: f64) {
+    fn SetD(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m22(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-e>
@@ -361,8 +400,9 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-e>
-    fn SetE(&self, value: f64) {
+    fn SetE(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m41(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-f>
@@ -371,33 +411,44 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrixreadonly-f>
-    fn SetF(&self, value: f64) {
+    fn SetF(&self, cx: &mut JSContext, value: f64) {
         self.upcast::<DOMMatrixReadOnly>().set_m42(value);
+        self.notify_svg_transform(cx);
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-multiplyself>
-    fn MultiplySelf(&self, other: &DOMMatrixInit) -> Fallible<DomRoot<DOMMatrix>> {
+    fn MultiplySelf(
+        &self,
+        cx: &mut JSContext,
+        other: &DOMMatrixInit,
+    ) -> Fallible<DomRoot<DOMMatrix>> {
         // Steps 1-3.
-        self.upcast::<DOMMatrixReadOnly>()
-            .multiply_self(other)
-            // Step 4.
-            .and(Ok(DomRoot::from_ref(self)))
+        self.upcast::<DOMMatrixReadOnly>().multiply_self(other)?;
+        self.notify_svg_transform(cx);
+        // Step 4.
+        Ok(DomRoot::from_ref(self))
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-premultiplyself>
-    fn PreMultiplySelf(&self, other: &DOMMatrixInit) -> Fallible<DomRoot<DOMMatrix>> {
+    fn PreMultiplySelf(
+        &self,
+        cx: &mut JSContext,
+        other: &DOMMatrixInit,
+    ) -> Fallible<DomRoot<DOMMatrix>> {
         // Steps 1-3.
         self.upcast::<DOMMatrixReadOnly>()
-            .pre_multiply_self(other)
-            // Step 4.
-            .and(Ok(DomRoot::from_ref(self)))
+            .pre_multiply_self(other)?;
+        self.notify_svg_transform(cx);
+        // Step 4.
+        Ok(DomRoot::from_ref(self))
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-translateself>
-    fn TranslateSelf(&self, tx: f64, ty: f64, tz: f64) -> DomRoot<DOMMatrix> {
+    fn TranslateSelf(&self, cx: &mut JSContext, tx: f64, ty: f64, tz: f64) -> DomRoot<DOMMatrix> {
         // Steps 1-2.
         self.upcast::<DOMMatrixReadOnly>()
             .translate_self(tx, ty, tz);
+        self.notify_svg_transform(cx);
         // Step 3.
         DomRoot::from_ref(self)
     }
@@ -405,6 +456,7 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-scaleself>
     fn ScaleSelf(
         &self,
+        cx: &mut JSContext,
         scaleX: f64,
         scaleY: Option<f64>,
         scaleZ: f64,
@@ -415,6 +467,7 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
         // Steps 1-6.
         self.upcast::<DOMMatrixReadOnly>()
             .scale_self(scaleX, scaleY, scaleZ, originX, originY, originZ);
+        self.notify_svg_transform(cx);
         // Step 7.
         DomRoot::from_ref(self)
     }
@@ -422,6 +475,7 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-scale3dself>
     fn Scale3dSelf(
         &self,
+        cx: &mut JSContext,
         scale: f64,
         originX: f64,
         originY: f64,
@@ -430,63 +484,87 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
         // Steps 1-4.
         self.upcast::<DOMMatrixReadOnly>()
             .scale_3d_self(scale, originX, originY, originZ);
+        self.notify_svg_transform(cx);
         // Step 5.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-rotateself>
-    fn RotateSelf(&self, rotX: f64, rotY: Option<f64>, rotZ: Option<f64>) -> DomRoot<DOMMatrix> {
+    fn RotateSelf(
+        &self,
+        cx: &mut JSContext,
+        rotX: f64,
+        rotY: Option<f64>,
+        rotZ: Option<f64>,
+    ) -> DomRoot<DOMMatrix> {
         // Steps 1-7.
         self.upcast::<DOMMatrixReadOnly>()
             .rotate_self(rotX, rotY, rotZ);
+        self.notify_svg_transform(cx);
         // Step 8.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-rotatefromvectorself>
-    fn RotateFromVectorSelf(&self, x: f64, y: f64) -> DomRoot<DOMMatrix> {
+    fn RotateFromVectorSelf(&self, cx: &mut JSContext, x: f64, y: f64) -> DomRoot<DOMMatrix> {
         // Step 1.
         self.upcast::<DOMMatrixReadOnly>()
             .rotate_from_vector_self(x, y);
+        self.notify_svg_transform(cx);
         // Step 2.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-rotateaxisangleself>
-    fn RotateAxisAngleSelf(&self, x: f64, y: f64, z: f64, angle: f64) -> DomRoot<DOMMatrix> {
+    fn RotateAxisAngleSelf(
+        &self,
+        cx: &mut JSContext,
+        x: f64,
+        y: f64,
+        z: f64,
+        angle: f64,
+    ) -> DomRoot<DOMMatrix> {
         // Steps 1-2.
         self.upcast::<DOMMatrixReadOnly>()
             .rotate_axis_angle_self(x, y, z, angle);
+        self.notify_svg_transform(cx);
         // Step 3.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-skewxself>
-    fn SkewXSelf(&self, sx: f64) -> DomRoot<DOMMatrix> {
+    fn SkewXSelf(&self, cx: &mut JSContext, sx: f64) -> DomRoot<DOMMatrix> {
         // Step 1.
         self.upcast::<DOMMatrixReadOnly>().skew_x_self(sx);
+        self.notify_svg_transform(cx);
         // Step 2.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-skewyself>
-    fn SkewYSelf(&self, sy: f64) -> DomRoot<DOMMatrix> {
+    fn SkewYSelf(&self, cx: &mut JSContext, sy: f64) -> DomRoot<DOMMatrix> {
         // Step 1.
         self.upcast::<DOMMatrixReadOnly>().skew_y_self(sy);
+        self.notify_svg_transform(cx);
         // Step 2.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-invertself>
-    fn InvertSelf(&self) -> DomRoot<DOMMatrix> {
+    fn InvertSelf(&self, cx: &mut JSContext) -> DomRoot<DOMMatrix> {
         // Steps 1-2.
         self.upcast::<DOMMatrixReadOnly>().invert_self();
+        self.notify_svg_transform(cx);
         // Step 3.
         DomRoot::from_ref(self)
     }
 
     /// <https://drafts.csswg.org/geometry-1/#dom-dommatrix-setmatrixvalue>
-    fn SetMatrixValue(&self, transformList: DOMString) -> Fallible<DomRoot<DOMMatrix>> {
+    fn SetMatrixValue(
+        &self,
+        cx: &mut JSContext,
+        transformList: DOMString,
+    ) -> Fallible<DomRoot<DOMMatrix>> {
         // 1. Parse transformList into an abstract matrix, and let
         // matrix and 2dTransform be the result. If the result is failure,
         // then throw a "SyntaxError" DOMException.
@@ -495,6 +573,8 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
         self.parent.set_is2D(is_2d);
         // 3. Set m11 element through m44 element to the element values of matrix in column-major order.
         self.parent.set_matrix(matrix);
+
+        self.notify_svg_transform(cx);
 
         // 4. Return the current matrix.
         Ok(DomRoot::from_ref(self))

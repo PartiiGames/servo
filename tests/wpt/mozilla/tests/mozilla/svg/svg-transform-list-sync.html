@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVGTransformList: matrix object, attribute and list stay in step</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<svg id="svg" width="10" height="10">
+  <defs><linearGradient id="g"/></defs>
+</svg>
+<script>
+const svg = document.getElementById("svg");
+const g = document.getElementById("g");
+const attr = () => g.getAttribute("gradientTransform");
+const asText = m => `matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f})`;
+
+test(() => {
+  g.setAttribute("gradientTransform", "translate(0 0)");
+  const m = g.gradientTransform.baseVal.getItem(0).matrix;
+  g.setAttribute("gradientTransform", "translate(5 5)");
+  m.a = 2;
+  assert_equals(attr(), asText(m), "attribute matches the matrix object");
+  const item = g.gradientTransform.baseVal.getItem(0);
+  assert_equals(item.matrix, m);
+  assert_equals(item.type, SVGTransform.SVG_TRANSFORM_MATRIX);
+}, "A matrix change after the attribute changed writes what the matrix object shows");
+
+test(() => {
+  g.setAttribute("gradientTransform", "scale(1 1)");
+  const am = g.gradientTransform.animVal.getItem(0).matrix;
+  try { am.a = 3; } catch (e) {}
+  assert_equals(am.a, 1, "animVal matrix keeps the base value");
+  assert_equals(attr(), "scale(1 1)");
+  assert_equals(g.gradientTransform.animVal.getItem(0).matrix.a, 1);
+}, "Changing an animVal item's matrix does not stick");
+
+test(() => {
+  g.setAttribute("gradientTransform", "matrix(0.1 0 0 1 0 0)");
+  g.gradientTransform.baseVal.appendItem(svg.createSVGTransform());
+  assert_equals(attr(), "matrix(0.1 0 0 1 0 0) matrix(1 0 0 1 0 0)");
+}, "A parsed matrix is written back as the floats it was given");
+
+test(() => {
+  g.setAttribute("gradientTransform", "translate(1 2)");
+  const item = g.gradientTransform.baseVal.getItem(0);
+  assert_throws_js(TypeError, () => item.setMatrix({ a: NaN }));
+  assert_throws_js(TypeError, () => svg.createSVGTransformFromMatrix({ e: Infinity }));
+  assert_throws_js(TypeError, () => g.gradientTransform.baseVal.createSVGTransformFromMatrix({ f: -Infinity }));
+  item.matrix.e = NaN;
+  assert_equals(attr(), "translate(1 2)", "attribute keeps its value");
+  assert_equals(g.gradientTransform.baseVal.getItem(0).matrix.e, 1);
+}, "Non-finite matrices are refused and never written to the attribute");
+
+test(() => {
+  for (const v of ["none ", " none", "\tnone\n"]) {
+    g.setAttribute("gradientTransform", v);
+    assert_equals(g.gradientTransform.baseVal.numberOfItems, 0, JSON.stringify(v));
+  }
+  g.setAttribute("gradientTransform", "translate(1,)");
+  assert_equals(g.gradientTransform.baseVal.numberOfItems, 0, "translate(1,) is invalid");
+}, "Whitespace around none, and a trailing comma");
+</script>

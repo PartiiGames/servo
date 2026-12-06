@@ -25,10 +25,10 @@ interface SVGSVGElement : SVGGraphicsElement {
   //SVGLength createSVGLength();
   //SVGAngle createSVGAngle();
   //DOMPoint createSVGPoint();
-  //DOMMatrix createSVGMatrix();
+  DOMMatrix createSVGMatrix();
   //DOMRect createSVGRect();
-  //SVGTransform createSVGTransform();
-  //SVGTransform createSVGTransformFromMatrix(DOMMatrixReadOnly matrix);
+  SVGTransform createSVGTransform();
+  [Throws] SVGTransform createSVGTransformFromMatrix(optional DOMMatrix2DInit matrix = {});
 
   //Element getElementById(DOMString elementId);
 

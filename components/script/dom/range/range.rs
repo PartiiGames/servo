@@ -1434,7 +1434,10 @@ impl WeakRangeVec {
     }
 
     pub(crate) fn for_each(&self, no_gc: &NoGC, mut callback: impl FnMut(&Range)) {
-        for weak_range in self.cell.safe_borrow_mut(no_gc).iter() {
+        let mut ranges = self.cell.safe_borrow_mut(no_gc);
+        // Drop dead ranges here (script thread, already O(n)), so they don't wait for the next push.
+        ranges.retain_alive();
+        for weak_range in ranges.iter() {
             if let Some(range) = weak_range.unrooted(no_gc) {
                 callback(&range);
             }
@@ -1446,7 +1449,7 @@ impl WeakRangeVec {
     }
 
     fn push(&self, weak_range: WeakRef<Range>) {
-        self.cell.borrow_mut().push(weak_range);
+        self.cell.borrow_mut().push_pruned(weak_range);
     }
 
     fn remove(&self, range_to_remove: &Range) {
@@ -1458,9 +1461,10 @@ impl WeakRangeVec {
 
 #[expect(unsafe_code)]
 unsafe impl JSTraceable for WeakRangeVec {
-    unsafe fn trace(&self, _: *mut JSTracer) {
-        self.cell.borrow_mut().retain_alive()
-    }
+    // Nothing to trace (weak). Dead ranges are dropped by `push` (script thread), not here: a trace hook may run
+    // on a parallel-marking helper thread, and `borrow_mut` plus `WeakRef` checks there race on non-atomic state
+    // (see `MutableWeakRef`'s impl in bindings/weakref.rs).
+    unsafe fn trace(&self, _: *mut JSTracer) {}
 }
 
 impl Document {
