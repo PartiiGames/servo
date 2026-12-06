@@ -217,11 +217,7 @@ pub fn send(target: &Target, bytes: Vec<u8>) -> bool {
 extern "C" fn report_at_exit() {
     if let Some(Some(w)) = GLOBAL.get() {
         let synced = w.sync(Duration::from_secs(2));
-        eprintln!(
-            "partii-trace-writer: {} synced={}",
-            w.summary(),
-            synced
-        );
+        eprintln!("partii-trace-writer: {} synced={}", w.summary(), synced);
     }
 }
 
@@ -254,7 +250,9 @@ mod tests {
         let target = Target::new(path.clone(), b"HEAD".to_vec());
         let (w, rx) = Writer::unstarted(3);
         let t = Instant::now();
-        let sent: Vec<bool> = (0..10u8).map(|i| w.send(&target, vec![b'a' + i; 4])).collect();
+        let sent: Vec<bool> = (0..10u8)
+            .map(|i| w.send(&target, vec![b'a' + i; 4]))
+            .collect();
         assert!(t.elapsed() < Duration::from_millis(500), "send blocked");
         assert_eq!(sent.iter().filter(|s| **s).count(), 3);
         assert_eq!(w.dropped(), 7);
