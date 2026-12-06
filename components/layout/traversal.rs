@@ -200,7 +200,15 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     };
 
     if is_display_none {
-        node.unset_all_boxes();
+        // A `display: none` element with no damage of its own and no box damage from its
+        // parent was already `display: none` at the last layout, when its boxes were
+        // unset; becoming `display: none` (or being inserted) always comes with damage.
+        // Skipping it keeps the walk cheap when many hidden siblings share a dirty parent.
+        if !element_damage.is_empty() ||
+            damage_from_parent.intersects(LayoutDamage::DescendantHasBoxDamage)
+        {
+            node.unset_all_boxes();
+        }
         return element_damage | damage_from_parent;
     }
 

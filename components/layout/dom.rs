@@ -628,7 +628,10 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
     }
 
     fn unset_all_boxes(&self) {
-        let mut layout_data = self.ensure_inner_layout_data();
+        // No layout data means there are no boxes to unset: don't create it.
+        let Some(mut layout_data) = self.inner_layout_data_mut() else {
+            return;
+        };
         *layout_data.self_box.borrow_mut() = None;
         layout_data.pseudo_boxes.clear();
 
