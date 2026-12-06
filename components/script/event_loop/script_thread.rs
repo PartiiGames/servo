@@ -1161,8 +1161,8 @@ impl ScriptThread {
         if raf_anchor_guard() {
             return since_last(frame_period().mul_f64(0.85));
         }
-        if raf_grid3_guard() || raf_grid_guard() {
-            // Grid and grid3: a renderer tick after an off-tick run takes the grid back at half a
+        if raf_grid4_guard() || raf_grid3_guard() || raf_grid_guard() {
+            // Grid, grid3 and grid4: a renderer tick after an off-tick run takes the grid back at half a
             // frame, so a timer-driven run never keeps refusing the ticks behind it (gate 3's lost
             // tick); otherwise 0.85 frame (the over-60 cap).
             let new_tick = self.animation_ticks.get() != self.animation_frame_tick.get();
@@ -1186,7 +1186,7 @@ impl ScriptThread {
     /// second at 60 fps), and a missed tick still gets the timer one frame after the anchor (gate
     /// 2's tick guard waited for the next tick: 33 ms frames on glitterfall).
     fn animation_frame_anchor(&self, now: Instant) -> Instant {
-        if raf_grid3_guard() {
+        if raf_grid3_guard() || raf_grid4_guard() {
             self.animation_frame_off_tick
                 .set(self.animation_ticks.get() == self.animation_frame_tick.get());
             // Grid3 (i): a run at least 0.85 frame after the last anchor counts from the last grid
@@ -1202,7 +1202,17 @@ impl ScriptThread {
                 let since = now.saturating_duration_since(last);
                 if since >= period.mul_f64(0.85) && since < period * 4 {
                     let k = ((since.as_secs_f64() / period.as_secs_f64()).floor() as u32).max(1);
-                    return (last + period * k).min(now);
+                    let grid_point = (last + period * k).min(now);
+                    if raf_grid4_guard() {
+                        // Grid4: the anchor floor. A run that came more than 0.1 frame after its
+                        // grid point counts from `now` minus 0.1 frame, so the next one (0.85
+                        // frame after the anchor) is never under 0.75 frame after this run.
+                        // Grid3 kept the grid point there and the next tick followed early:
+                        // boat raf-late 12-06, short runs after runs 1.25 frames late.
+                        let floor = now.checked_sub(period.mul_f64(0.1)).unwrap_or(now);
+                        return grid_point.max(floor);
+                    }
+                    return grid_point;
                 }
             }
             return now;
@@ -1568,8 +1578,8 @@ impl ScriptThread {
             if raf_trace() {
                 self.raf_deferral_due.set(Some(due));
             }
-            if raf_grid3_guard() {
-                // Grid3 (iii): the deferral wakes the script thread on time. Its own timed wait
+            if raf_grid3_guard() || raf_grid4_guard() {
+                // Grid3 and grid4 (iii): the deferral wakes the script thread on time. Its own timed wait
                 // (select_deadline) is an ordinary timed wait, which macOS coalesces and wakes
                 // late; a helper thread (time-constraint policy on macOS, like PaintTimerThread
                 // under PARTII_FRAME_TIMER) sleeps to `due` and wakes this thread with a no-op
@@ -5280,6 +5290,14 @@ fn raf_grid_guard() -> bool {
 fn raf_grid3_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid3"))
+}
+
+/// Partii: PARTII_RAF_GUARD=grid4: grid3 plus the anchor floor (see
+/// `ScriptThread::animation_frame_anchor`): a run never counts from more than 0.1 frame before it
+/// started, so a late-anchored run is not followed early (harness/perf/raf-late2-gate.txt).
+fn raf_grid4_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_RAF_GUARD").as_deref() == Ok("grid4"))
 }
 
 /// Partii (perf 12-06, TEST ONLY, inert unless set): `PARTII_TESTONLY_DEFER_LATE_MS_NEVER_IN_GAMES=<L>`
