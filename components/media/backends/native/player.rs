@@ -548,7 +548,12 @@ impl Read for SharedBytes {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let pos = self.0.position() as usize;
         let data = self.0.get_ref();
-        let n = buf.len().min(data.len().saturating_sub(pos));
+        // A seek may leave the position past the end (Seek allows it); reading there is EOF,
+        // not a slice out of range (WPT media track tests panicked here, 12-05).
+        if pos >= data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(data.len() - pos);
         buf[..n].copy_from_slice(&data[pos..pos + n]);
         self.0.set_position((pos + n) as u64);
         Ok(n)
@@ -1294,5 +1299,19 @@ mod hub_tests {
         tx.send(HubMsg::Cmd(1, Cmd::Quit)).unwrap();
         drop(tx);
         hub.join().expect("the hub thread must not panic");
+    }
+
+    #[test]
+    fn shared_bytes_read_past_the_end_is_eof() {
+        let mut b = SharedBytes(Cursor::new(Arc::new(vec![1u8, 2, 3, 4])));
+        let mut buf = [0u8; 8];
+        // Seek allows positions past the end; a read there is EOF (0 bytes), not a panic.
+        assert_eq!(b.seek(SeekFrom::Start(99_619_837)).unwrap(), 99_619_837);
+        assert_eq!(b.read(&mut buf).unwrap(), 0);
+        assert_eq!(b.seek(SeekFrom::End(0)).unwrap(), 4);
+        assert_eq!(b.read(&mut buf).unwrap(), 0);
+        assert_eq!(b.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(b.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], &[3, 4]);
     }
 }
