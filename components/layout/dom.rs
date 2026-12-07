@@ -129,12 +129,20 @@ impl InnerDOMLayoutData {
                     return false;
                 }
                 let start = out.len();
+                // Absolutely positioned layout roots record `Fragment::LayoutRoot`, whose
+                // inner box fragment is the one the fragment tree holds.
                 for fragment in base.fragments().iter() {
-                    match fragment {
-                        Fragment::Box(box_fragment) | Fragment::Float(box_fragment)
+                    let box_fragment = match fragment {
+                        Fragment::Box(_) | Fragment::Float(_) | Fragment::LayoutRoot(_) => {
+                            fragment.retrieve_box_fragment()
+                        },
+                        _ => None,
+                    };
+                    match box_fragment {
+                        Some(box_fragment)
                             if ServoArc::ptr_eq(&*box_fragment.style(), &base.style) =>
                         {
-                            out.push(box_fragment.clone())
+                            out.push((*box_fragment).clone())
                         },
                         _ => {
                             sc_diag(19);

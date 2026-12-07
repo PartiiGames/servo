@@ -459,8 +459,15 @@ impl<'a> ElementDamageSet<'a> {
                 .on_element
                 .contains(LayoutDamage::RebuildStackingContextTree)
             {
+                // Once one element needs a full stacking context build, the others need
+                // no classification: skip it (and the shared lock) for the rest of this
+                // traversal.
                 let mut fragments = Vec::new();
-                if self.on_element.only_layout_modes() == LayoutDamage::RecalculateOverflow &&
+                if layout_context
+                    .stacking_context_damage_not_transform_only
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                } else if self.on_element.only_layout_modes() == LayoutDamage::RecalculateOverflow &&
                     self.node.transform_only_change_fragments(
                         &layout_context.style_context,
                         &mut fragments,
