@@ -14,6 +14,11 @@
 //! is dropped inline, as before, so a burst can never grow memory past
 //! `QUEUE_BATCHES * BATCH` queued styles plus one partial batch per thread.
 //!
+//! Rule tree: dropping a style drops its rule node, and `RuleTree::gc` must not run while another
+//! thread touches the tree. The drop thread holds `RULE_TREE_LOCK` while it frees a batch;
+//! `RuleTree::maybe_gc` skips a GC while the lock is held (it runs on the next call), and `gc` and
+//! the tree's own drop wait for it.
+//!
 //! `PARTII_STYLE_DROP_THREAD=0` turns it off (every drop inline). `PARTII_STYLE_DROP_LOG=1`
 //! prints counts of deferred and inline batches to stderr every 2 s.
 
@@ -23,7 +28,10 @@ use servo_arc::Arc;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
+
+/// Held by the drop thread while it frees a batch, and by rule tree GC (see the module docs).
+pub static RULE_TREE_LOCK: Mutex<()> = Mutex::new(());
 
 const BATCH: usize = 256;
 const QUEUE_BATCHES: usize = 64;
@@ -42,7 +50,9 @@ static SENDER: LazyLock<Option<SyncSender<Vec<ElementStyles>>>> = LazyLock::new(
         .spawn(move || {
             let mut last = std::time::Instant::now();
             while let Ok(batch) = rx.recv() {
+                let guard = RULE_TREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 drop(batch);
+                drop(guard);
                 if *LOG && last.elapsed().as_secs() >= 2 {
                     last = std::time::Instant::now();
                     eprintln!(

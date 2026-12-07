@@ -43,6 +43,8 @@ pub struct RuleTree {
 
 impl Drop for RuleTree {
     fn drop(&mut self) {
+        // Partii: wait for the style drop thread to finish its batch (deferred_drop).
+        let _g = crate::deferred_drop::RULE_TREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { self.swap_free_list_and_gc(ptr::null_mut()) }
     }
 }
@@ -92,6 +94,8 @@ impl RuleTree {
 
     /// This can only be called when no other threads is accessing this tree.
     pub fn gc(&self) {
+        // Partii: wait for the style drop thread to finish its batch (deferred_drop).
+        let _g = crate::deferred_drop::RULE_TREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { self.swap_free_list_and_gc(RuleNode::DANGLING_PTR) }
     }
 
@@ -101,7 +105,11 @@ impl RuleTree {
         self.maybe_dump_stats();
 
         if self.root.p.approximate_free_count.load(Ordering::Relaxed) > RULE_TREE_GC_INTERVAL {
-            self.gc();
+            // Partii: the style drop thread is freeing a batch; GC on the next call instead.
+            let Ok(_g) = crate::deferred_drop::RULE_TREE_LOCK.try_lock() else {
+                return;
+            };
+            unsafe { self.swap_free_list_and_gc(RuleNode::DANGLING_PTR) }
         }
     }
 
