@@ -9,7 +9,7 @@ bitflags! {
     /// Individual layout actions that may be necessary after restyling. This is an extension
     /// of `RestyleDamage` from stylo, which only uses the 4 lower bits.
     #[derive(Clone, Copy, Debug,Default, Eq, PartialEq)]
-    pub struct LayoutDamage: u16 {
+    pub struct LayoutDamage: u32 {
         // Layout Modes
         //
         // These should be kept in sync with the layout modes defined in Stylo's `RestyleDamage`.
@@ -22,6 +22,8 @@ bitflags! {
         const RecalculateOverflow = 0b0111;
         /// Any other type of damage, which requires running layout again.
         const Relayout = 0b1111;
+        /// Partii: `RestyleDamage::RECALCULATE_OVERFLOW_NOT_TRANSFORM_ONLY` (bit 16).
+        const OverflowNotTransformOnly = 1 << 16;
 
         // Layout-specific damage
         /// Clear the cached inline content sizes and recompute them during the next layout.

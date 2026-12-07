@@ -14,7 +14,8 @@ use crate::dom::TElement;
 use crate::matching::{StyleChange, StyleDifference};
 use crate::properties::{
     restyle_damage_rebuild_box, restyle_damage_rebuild_stacking_context,
-    restyle_damage_recalculate_overflow, restyle_damage_recalculate_overflow_non_transform,
+    restyle_damage_recalculate_overflow_non_transform,
+    restyle_damage_recalculate_overflow_transform_family,
     restyle_damage_repaint, style_structs, ComputedValues,
 };
 use crate::values::computed::basic_shape::ClipPath;
@@ -28,7 +29,7 @@ bitflags! {
     /// for users of the crate to add their own custom types of damage that correspond to the
     /// layout system they are implementing.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct ServoRestyleDamage: u16 {
+    pub struct ServoRestyleDamage: u32 {
         /// Repaint the node itself.
         ///
         /// Propagates both up and down the flow tree.
@@ -48,6 +49,14 @@ bitflags! {
         ///
         /// Propagates both up and down the flow tree.
         const RELAYOUT = 0b1111;
+
+        /// Partii: set with `RECALCULATE_OVERFLOW` when that damage does not come only from the
+        /// transform family (transform, rotate, translate, scale, transform-origin), or when the
+        /// stacking context structure may change. Without it, a `RECALCULATE_OVERFLOW` change is
+        /// transform-only and layout may update reference frame transforms in place. A negative
+        /// flag so that OR-ing several restyles' damage stays correct; `reconstruct()` sets it.
+        /// Bit 16: bits 4-15 are layout's own (`LayoutDamage`).
+        const RECALCULATE_OVERFLOW_NOT_TRANSFORM_ONLY = 1 << 16;
     }
 }
 
@@ -104,20 +113,6 @@ impl ServoRestyleDamage {
         };
 
         StyleDifference { damage, change }
-    }
-
-    /// Partii: whether `old` -> `new` is a transform-only change for layout: the only
-    /// properties that differ at the `RECALCULATE_OVERFLOW` level or above are the transform
-    /// family (transform, rotate, translate, scale, transform-origin), so boxes, fragments and
-    /// stacking contexts keep their structure and only reference frame transforms (and the
-    /// scrollable overflow they contribute to) change. Lower-level (repaint) changes may come
-    /// with it; they only need a new display list.
-    pub fn is_transform_only_change(old: &ComputedValues, new: &ComputedValues) -> bool {
-        !std::ptr::eq(old, new)
-            && !augmented_restyle_damage_rebuild_box(old, new)
-            && restyle_damage_recalculate_overflow(old, new)
-            && !restyle_damage_recalculate_overflow_non_transform(old, new)
-            && !augmented_restyle_damage_rebuild_stacking_context(old, new)
     }
 
     /// Returns a bitmask indicating that the frame needs to be reconstructed.
@@ -191,8 +186,18 @@ fn compute_damage(old: &ComputedValues, new: &ComputedValues) -> ServoRestyleDam
     // so we can skip the diffing process for later flags if an earlier flag is true
     if augmented_restyle_damage_rebuild_box(old, new) {
         ServoRestyleDamage::RELAYOUT
-    } else if restyle_damage_recalculate_overflow(old, new) {
-        ServoRestyleDamage::RECALCULATE_OVERFLOW
+    } else if restyle_damage_recalculate_overflow_non_transform(old, new) {
+        // Partii: the recalculate_overflow compare split in two (same properties, same cost),
+        // so that transform-only changes are known here, on the style threads.
+        ServoRestyleDamage::RECALCULATE_OVERFLOW |
+            ServoRestyleDamage::RECALCULATE_OVERFLOW_NOT_TRANSFORM_ONLY
+    } else if restyle_damage_recalculate_overflow_transform_family(old, new) {
+        if augmented_restyle_damage_rebuild_stacking_context(old, new) {
+            ServoRestyleDamage::RECALCULATE_OVERFLOW |
+                ServoRestyleDamage::RECALCULATE_OVERFLOW_NOT_TRANSFORM_ONLY
+        } else {
+            ServoRestyleDamage::RECALCULATE_OVERFLOW
+        }
     } else if augmented_restyle_damage_rebuild_stacking_context(old, new) {
         ServoRestyleDamage::REBUILD_STACKING_CONTEXT
     } else if restyle_damage_repaint(old, new) {

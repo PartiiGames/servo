@@ -67,7 +67,7 @@ pub(crate) struct LayoutContext<'a> {
     pub device_size: Size2D<f32, DevicePixel>,
 
     /// Partii: box fragments of elements whose style changed in a transform-only way in this
-    /// restyle (see `ServoRestyleDamage::is_transform_only_change`), for an in-place stacking
+    /// restyle (no `RECALCULATE_OVERFLOW_NOT_TRANSFORM_ONLY` damage), for an in-place stacking
     /// context tree update.
     pub transform_only_fragments: Mutex<Vec<Arc<BoxFragment>>>,
 

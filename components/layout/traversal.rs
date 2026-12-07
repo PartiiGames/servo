@@ -468,10 +468,10 @@ impl<'a> ElementDamageSet<'a> {
                     .load(std::sync::atomic::Ordering::Relaxed)
                 {
                 } else if self.on_element.only_layout_modes() == LayoutDamage::RecalculateOverflow &&
-                    self.node.transform_only_change_fragments(
-                        &layout_context.style_context,
-                        &mut fragments,
-                    )
+                    !self
+                        .on_element
+                        .contains(LayoutDamage::OverflowNotTransformOnly) &&
+                    self.node.transform_only_change_fragments(&mut fragments)
                 {
                     layout_context
                         .transform_only_fragments
@@ -480,6 +480,11 @@ impl<'a> ElementDamageSet<'a> {
                 } else {
                     if self.on_element.only_layout_modes() != LayoutDamage::RecalculateOverflow {
                         crate::display_list::sc_diag(16);
+                    } else if self
+                        .on_element
+                        .contains(LayoutDamage::OverflowNotTransformOnly)
+                    {
+                        crate::display_list::sc_diag(18);
                     }
                     layout_context
                         .stacking_context_damage_not_transform_only

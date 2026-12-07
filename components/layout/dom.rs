@@ -17,7 +17,7 @@ use servo_base::text::{AssumeUnder4GB, RangeAny, Utf32CodeUnits};
 use smallvec::SmallVec;
 use style::context::SharedStyleContext;
 use style::properties::ComputedValues;
-use style::selector_parser::{PseudoElement, RestyleDamage};
+use style::selector_parser::PseudoElement;
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
 use web_atoms::{local_name, ns};
 
@@ -108,11 +108,7 @@ impl InnerDOMLayoutData {
     /// Partii: if this node's style change (its boxes' style against `new_style`) is
     /// transform-only, push its box fragments to `out` and return true. Conservative: false
     /// for nodes with pseudo-element boxes or fragments styled by something else.
-    fn transform_only_change_fragments(
-        &self,
-        new_style: &ServoArc<ComputedValues>,
-        out: &mut Vec<Arc<BoxFragment>>,
-    ) -> bool {
+    fn transform_only_change_fragments(&self, out: &mut Vec<Arc<BoxFragment>>) -> bool {
         if !self.pseudo_boxes.is_empty() {
             sc_diag(17);
             return false;
@@ -124,10 +120,6 @@ impl InnerDOMLayoutData {
         };
         layout_box
             .with_base(|base| {
-                if !RestyleDamage::is_transform_only_change(&base.style, new_style) {
-                    sc_diag(18);
-                    return false;
-                }
                 let start = out.len();
                 // Absolutely positioned layout roots record `Fragment::LayoutRoot`, whose
                 // inner box fragment is the one the fragment tree holds.
@@ -509,11 +501,7 @@ pub(crate) trait NodeExt<'dom> {
 
     /// Partii: see `InnerDOMLayoutData::transform_only_change_fragments`. Call before
     /// [`Self::repair_style`].
-    fn transform_only_change_fragments(
-        &self,
-        context: &SharedStyleContext,
-        out: &mut Vec<Arc<BoxFragment>>,
-    ) -> bool;
+    fn transform_only_change_fragments(&self, out: &mut Vec<Arc<BoxFragment>>) -> bool;
 
     /// Whether or not this node isolates downward flowing box tree rebuild damage and
     /// fragment tree layout cache damage. Roughly, this corresponds to independent
@@ -760,15 +748,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn transform_only_change_fragments(
-        &self,
-        context: &SharedStyleContext,
-        out: &mut Vec<Arc<BoxFragment>>,
-    ) -> bool {
+    fn transform_only_change_fragments(&self, out: &mut Vec<Arc<BoxFragment>>) -> bool {
         let Some(layout_data) = self.inner_layout_data() else {
             return false;
         };
-        layout_data.transform_only_change_fragments(&self.style(context), out)
+        layout_data.transform_only_change_fragments(out)
     }
 
     fn isolates_damage_for_damage_propagation(&self) -> bool {
