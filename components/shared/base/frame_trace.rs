@@ -8,8 +8,9 @@
 //! Off unless `PARTII_FRAME_TRACE=<dir>` is set (the soaks set it). Then every instrumented phase
 //! (script turns, the game's JS, GC, layout, display lists, WebRender, GL submit, WebGL, image
 //! decode, shader compile, texture upload, IPC waits) records a span on the thread it ran on, and
-//! the start of each rAF tick and each present records a mark. Each thread writes its spans to
-//! `<dir>/ft-<pid>-<n>.bin`, flushed every second and when its buffer fills: a header (`PFT1`,
+//! the start of each rAF tick and each present records a mark. Each thread's spans go to
+//! `<dir>/ft-<pid>-<n>.bin`, handed every second and when its buffer fills to the trace writer
+//! thread (`trace_writer`: a traced thread never writes a file itself): a header (`PFT1`,
 //! the pid as u32, the thread name's length as u16 and the name), then 16-byte little-endian
 //! records `start_ns: u64, dur_ns: u32, phase: u8, depth: u8, aux: u16`, times since this
 //! module's clock started (`<dir>/ft-<pid>-info.jsonl` holds that start as Unix ms, and facts such
@@ -20,12 +21,12 @@
 //! spans a second; when off, one load of a lazily set flag.
 
 use std::cell::RefCell;
-use std::fs::File;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
+
+use crate::trace_writer::{self, Target};
 
 /// What a span or mark is. The numbers are the file format: never reuse one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,7 +96,7 @@ static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 });
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static SEQ: AtomicU32 = AtomicU32::new(0);
-static INFO: Mutex<Option<File>> = Mutex::new(None);
+static INFO: Mutex<Option<Target>> = Mutex::new(None);
 
 /// Whether the trace is on (`PARTII_FRAME_TRACE`).
 #[inline]
@@ -122,8 +123,7 @@ struct Rec {
 }
 
 struct Buf {
-    file: Option<File>,
-    failed: bool,
+    target: Option<Target>,
     out: Vec<u8>,
     stack: Vec<(Phase, u64)>,
     pending: Option<Rec>,
@@ -133,8 +133,7 @@ struct Buf {
 impl Buf {
     fn new() -> Self {
         Buf {
-            file: None,
-            failed: false,
+            target: None,
             out: Vec::with_capacity(FLUSH_BYTES + 64),
             stack: Vec::with_capacity(16),
             pending: None,
@@ -182,45 +181,32 @@ impl Buf {
 
     fn flush(&mut self, now: u64) {
         self.last_flush = now;
-        if self.out.is_empty() || self.failed {
+        if self.out.is_empty() {
             self.out.clear();
             return;
         }
-        if self.file.is_none() {
+        if self.target.is_none() {
             let Some(dir) = DIR.as_ref() else { return };
             let name = format!(
                 "ft-{}-{}.bin",
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             );
-            match File::create(dir.join(name)) {
-                Ok(mut file) => {
-                    let thread = std::thread::current();
-                    let tname = thread.name().unwrap_or("?").as_bytes();
-                    let tname = &tname[..tname.len().min(200)];
-                    let mut head = Vec::with_capacity(16 + tname.len());
-                    head.extend_from_slice(b"PFT1");
-                    head.extend_from_slice(&std::process::id().to_le_bytes());
-                    head.extend_from_slice(&(tname.len() as u16).to_le_bytes());
-                    head.extend_from_slice(tname);
-                    if file.write_all(&head).is_err() {
-                        self.failed = true;
-                        return;
-                    }
-                    self.file = Some(file);
-                },
-                Err(_) => {
-                    self.failed = true;
-                    return;
-                },
-            }
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("?").as_bytes();
+            let tname = &tname[..tname.len().min(200)];
+            let mut head = Vec::with_capacity(16 + tname.len());
+            head.extend_from_slice(b"PFT1");
+            head.extend_from_slice(&std::process::id().to_le_bytes());
+            head.extend_from_slice(&(tname.len() as u16).to_le_bytes());
+            head.extend_from_slice(tname);
+            self.target = Some(Target::new(dir.join(name), head));
         }
-        if let Some(file) = self.file.as_mut() {
-            if file.write_all(&self.out).is_err() {
-                self.failed = true;
-            }
+        if let Some(target) = self.target.as_ref() {
+            // Never a write() here: the writer thread does it (dropped and counted if it is behind).
+            let out = std::mem::replace(&mut self.out, Vec::with_capacity(FLUSH_BYTES + 64));
+            trace_writer::send(target, out);
         }
-        self.out.clear();
     }
 }
 
@@ -356,7 +342,8 @@ pub fn mark(phase: Phase, aux: u16) {
     });
 }
 
-/// Writes this thread's buffered spans now (a thread about to block for long, or exit).
+/// Hands this thread's buffered spans to the writer thread now (a thread about to block for
+/// long, or exit).
 pub fn flush() {
     if !enabled() {
         return;
@@ -375,29 +362,27 @@ pub fn info(key: &str, value: &str) {
     if !enabled() {
         return;
     }
-    let Ok(mut file) = INFO.lock() else { return };
-    if file.is_none() {
+    let Ok(mut target) = INFO.lock() else { return };
+    if target.is_none() {
         let Some(dir) = DIR.as_ref() else { return };
-        let Ok(mut f) = File::create(dir.join(format!("ft-{}-info.jsonl", std::process::id())))
-        else {
-            return;
-        };
         let unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0) -
             START.elapsed().as_secs_f64() * 1000.0;
-        let _ = writeln!(f, "{{\"k\":\"start\",\"unix_ms\":{unix_ms:.3}}}");
-        *file = Some(f);
+        let head = format!("{{\"k\":\"start\",\"unix_ms\":{unix_ms:.3}}}\n");
+        *target = Some(Target::new(
+            dir.join(format!("ft-{}-info.jsonl", std::process::id())),
+            head.into_bytes(),
+        ));
     }
-    if let Some(f) = file.as_mut() {
-        let _ = writeln!(
-            f,
-            "{{\"k\":{},\"v\":{},\"t_ns\":{}}}",
+    if let Some(target) = target.as_ref() {
+        let line = format!(
+            "{{\"k\":{},\"v\":{},\"t_ns\":{}}}\n",
             serde_json::Value::from(key),
             serde_json::Value::from(value),
             now_ns()
         );
-        let _ = f.flush();
+        trace_writer::send(target, line.into_bytes());
     }
 }
 
@@ -429,6 +414,7 @@ mod tests {
         let off = t.elapsed().as_nanos() as f64 / n as f64;
         flush();
         info("test", "ok");
+        assert!(trace_writer::global().unwrap().sync(std::time::Duration::from_secs(10)));
         let bytes: u64 = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok()?.metadata().ok())

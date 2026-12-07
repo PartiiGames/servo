@@ -1021,17 +1021,19 @@ unsafe extern "C" fn get_size(obj: *mut JSObject) -> usize {
 }
 
 /// Opt-in GC pause recording for measurement: with `PARTII_GC_STATS=<dir>` every script and
-/// worker thread writes `<dir>/gc-<pid>-<n>.jsonl`, one line per major GC slice ("slice": its
+/// worker thread records `<dir>/gc-<pid>-<n>.jsonl` (written by servo_base's trace writer thread,
+/// never by the measured thread), one line per major GC slice ("slice": its
 /// wall time, whether the cycle was incremental, the reason, GC heap bytes after it), per finished
 /// cycle ("cycle": slices and wall time from first to last slice) and per minor (nursery) GC
 /// ("minor"). Times in ms; `t` is ms since the process started. Off unless the variable is set.
 mod gc_stats {
     use std::cell::RefCell;
-    use std::fs::File;
-    use std::io::{BufWriter, Write};
+    use std::io::Write;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    use servo_base::trace_writer::{self, Target};
 
     use js::jsapi::{
         GCDescription, GCNurseryProgress, GCProgress, GCReason, JS_GetGCParameter,
@@ -1049,7 +1051,9 @@ mod gc_stats {
     }
 
     struct Stats {
-        out: BufWriter<File>,
+        /// Lines not yet handed to the writer thread.
+        out: Vec<u8>,
+        target: Target,
         cycle_start: Option<Instant>,
         slice_start: Option<Instant>,
         slice_cpu: Option<(f64, i64)>,
@@ -1073,18 +1077,15 @@ mod gc_stats {
                     std::process::id(),
                     SEQ.fetch_add(1, Ordering::Relaxed)
                 );
-                let Ok(file) = File::create(std::path::Path::new(dir).join(name)) else {
-                    return;
-                };
-                let mut out = BufWriter::new(file);
                 let thread = std::thread::current();
-                let _ = writeln!(
-                    out,
-                    "{{\"k\":\"thread\",\"name\":{:?}}}",
+                let head = format!(
+                    "{{\"k\":\"thread\",\"name\":{:?}}}\n",
                     thread.name().unwrap_or("?")
                 );
+                let target = Target::new(std::path::Path::new(dir).join(name), head.into_bytes());
                 *cell = Some(Stats {
-                    out,
+                    out: Vec::with_capacity(4096),
+                    target,
                     cycle_start: None,
                     slice_start: None,
                     slice_cpu: None,
@@ -1100,6 +1101,20 @@ mod gc_stats {
                 f(stats);
             }
         })
+    }
+
+    impl Stats {
+        /// Hands the buffered lines to the writer thread (never blocks, never writes a file).
+        fn flush(&mut self) {
+            let out = std::mem::replace(&mut self.out, Vec::with_capacity(4096));
+            trace_writer::send(&self.target, out);
+        }
+    }
+
+    impl Drop for Stats {
+        fn drop(&mut self) {
+            self.flush();
+        }
     }
 
     fn ms(since: Instant) -> f64 {
@@ -1191,7 +1206,7 @@ mod gc_stats {
                     heap_bytes(cx),
                     cpu_fields(s.slice_cpu.take())
                 );
-                let _ = s.out.flush();
+                s.flush();
             },
             GCProgress::GC_CYCLE_END => {
                 let Some(start) = s.cycle_start.take() else { return };
@@ -1204,7 +1219,7 @@ mod gc_stats {
                     s.slices,
                     heap_bytes(cx)
                 );
-                let _ = s.out.flush();
+                s.flush();
             },
         });
     }
@@ -1240,7 +1255,7 @@ mod gc_stats {
                 );
                 s.minors += 1;
                 if s.minors % 64 == 0 {
-                    let _ = s.out.flush();
+                    s.flush();
                 }
             },
         });
