@@ -93,6 +93,19 @@ pub(crate) struct BoxFragmentRareData {
     /// If the associated [`BoxFragment`] establishes a spatial node via CSS this holds the
     /// [`ScrollTreeNodeId`] for the generated node set during stacking context tree construction.
     pub generated_scroll_tree_node_id: Option<ScrollTreeNodeId>,
+
+    /// Partii: the reference frame this fragment's transform created in the stacking context
+    /// tree with the given generation, and the containing block rect it was built against, so
+    /// a transform-only style change can update that frame in place.
+    pub reference_frame_record: Option<ReferenceFrameRecord>,
+}
+
+/// Partii: see [`BoxFragmentRareData::reference_frame_record`].
+#[derive(Clone, Copy, MallocSizeOf)]
+pub(crate) struct ReferenceFrameRecord {
+    pub generation: u64,
+    pub node: ScrollTreeNodeId,
+    pub containing_block_rect: PhysicalRect<Au>,
 }
 
 impl BoxFragmentRareData {
@@ -106,6 +119,7 @@ impl BoxFragmentRareData {
                     specific_layout_info: Some(info),
                     generated_clip_id: None,
                     generated_scroll_tree_node_id: None,
+                    reference_frame_record: None,
                 })))
             })
             .unwrap_or_default()
@@ -265,7 +279,17 @@ impl BoxFragment {
             rare_data.generated_clip_id = None;
             rare_data.generated_scroll_tree_node_id = None;
             rare_data.resolved_sticky_insets = None;
+            rare_data.reference_frame_record = None;
         }
+    }
+
+    /// Partii: see [`BoxFragmentRareData::reference_frame_record`].
+    pub(crate) fn reference_frame_record(&self) -> Option<ReferenceFrameRecord> {
+        self.rare_data.get()?.borrow().reference_frame_record
+    }
+
+    pub(crate) fn set_reference_frame_record(&self, record: ReferenceFrameRecord) {
+        self.ensure_rare_data().reference_frame_record = Some(record);
     }
 
     pub(crate) fn resolved_sticky_insets(

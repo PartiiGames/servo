@@ -14,7 +14,8 @@ use crate::dom::TElement;
 use crate::matching::{StyleChange, StyleDifference};
 use crate::properties::{
     restyle_damage_rebuild_box, restyle_damage_rebuild_stacking_context,
-    restyle_damage_recalculate_overflow, restyle_damage_repaint, style_structs, ComputedValues,
+    restyle_damage_recalculate_overflow, restyle_damage_recalculate_overflow_non_transform,
+    restyle_damage_repaint, style_structs, ComputedValues,
 };
 use crate::values::computed::basic_shape::ClipPath;
 use crate::values::computed::Perspective;
@@ -103,6 +104,20 @@ impl ServoRestyleDamage {
         };
 
         StyleDifference { damage, change }
+    }
+
+    /// Partii: whether `old` -> `new` is a transform-only change for layout: the only
+    /// properties that differ at the `RECALCULATE_OVERFLOW` level or above are the transform
+    /// family (transform, rotate, translate, scale, transform-origin), so boxes, fragments and
+    /// stacking contexts keep their structure and only reference frame transforms (and the
+    /// scrollable overflow they contribute to) change. Lower-level (repaint) changes may come
+    /// with it; they only need a new display list.
+    pub fn is_transform_only_change(old: &ComputedValues, new: &ComputedValues) -> bool {
+        !std::ptr::eq(old, new)
+            && !augmented_restyle_damage_rebuild_box(old, new)
+            && restyle_damage_recalculate_overflow(old, new)
+            && !restyle_damage_recalculate_overflow_non_transform(old, new)
+            && !augmented_restyle_damage_rebuild_stacking_context(old, new)
     }
 
     /// Returns a bitmask indicating that the frame needs to be reconstructed.

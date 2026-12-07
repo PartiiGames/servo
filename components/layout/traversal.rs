@@ -453,6 +453,29 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
+            // Partii: note whether this element's stacking-context-level damage is a
+            // transform-only change that the stacking context tree can take in place.
+            if self
+                .on_element
+                .contains(LayoutDamage::RebuildStackingContextTree)
+            {
+                let mut fragments = Vec::new();
+                if self.on_element.only_layout_modes() == LayoutDamage::RecalculateOverflow &&
+                    self.node.transform_only_change_fragments(
+                        &layout_context.style_context,
+                        &mut fragments,
+                    )
+                {
+                    layout_context
+                        .transform_only_fragments
+                        .lock()
+                        .extend(fragments);
+                } else {
+                    layout_context
+                        .stacking_context_damage_not_transform_only
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             self.node.repair_style(&layout_context.style_context);
         }
 

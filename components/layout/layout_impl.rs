@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use accesskit::ActionRequest;
@@ -87,6 +88,7 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, VisibilityTest,
+    in_place_transform_updates_enabled,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -99,7 +101,7 @@ use crate::query::{
     process_scroll_container_query,
 };
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::fragment_tree::Fragment;
+use crate::fragment_tree::{BoxFragment, Fragment};
 use crate::has_invalidation;
 use crate::{BoxTree, FragmentTree};
 
@@ -197,6 +199,11 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// Partii: when `need_new_stacking_context_tree` is set only by transform-only style
+    /// changes, the box fragments whose transforms changed (see
+    /// `StackingContextTree::update_transforms_in_place`); `None` means a full rebuild.
+    transform_only_updates: RefCell<Option<Vec<Arc<BoxFragment>>>>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -912,6 +919,7 @@ impl LayoutThread {
             container_nodes: Vec::new(),
             force_full_restyle: false,
             need_new_stacking_context_tree: Cell::new(false),
+            transform_only_updates: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1415,6 +1423,8 @@ impl LayoutThread {
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            transform_only_fragments: Default::default(),
+            stacking_context_damage_not_transform_only: Default::default(),
         };
 
         let restyle = reflow_request
@@ -1492,6 +1502,24 @@ impl LayoutThread {
         };
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+            // Partii: if every reason for a new stacking context tree since the last one was
+            // built is a transform-only change on preserved fragments, keep the list so the
+            // tree can be updated in place (see `build_stacking_context_tree`).
+            let fragments = std::mem::take(&mut *layout_context.transform_only_fragments.lock());
+            let in_place = in_place_transform_updates_enabled() &&
+                !damage.contains(LayoutDamage::Relayout) &&
+                !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) &&
+                !layout_context
+                    .stacking_context_damage_not_transform_only
+                    .load(Ordering::Relaxed) &&
+                !fragments.is_empty() &&
+                self.stacking_context_tree.borrow().is_some();
+            let mut pending = self.transform_only_updates.borrow_mut();
+            if in_place && (!self.need_new_stacking_context_tree.get() || pending.is_some()) {
+                pending.get_or_insert_with(Vec::new).extend(fragments);
+            } else {
+                *pending = None;
+            }
             self.need_new_stacking_context_tree.set(true);
         }
         if damage.contains(LayoutDamage::Repaint) {
@@ -1620,6 +1648,25 @@ impl LayoutThread {
         };
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+
+        // Partii: transform-only changes since the last tree: update it in place.
+        let transform_only_updates = self.transform_only_updates.borrow_mut().take();
+        if let Some(fragments) = transform_only_updates &&
+            let Some(tree) = stacking_context_tree.as_mut() &&
+            tree.paint_info.viewport_details == viewport_details &&
+            {
+                let _ft = servo_base::frame_trace::span(
+                    servo_base::frame_trace::Phase::LayoutStackingContextInPlace,
+                );
+                tree.update_transforms_in_place(fragment_tree, &fragments)
+            }
+        {
+            tree.paint_info.first_reflow = !self.have_ever_generated_display_list.get();
+            self.need_new_stacking_context_tree.set(false);
+            assert!(self.need_new_display_list.get());
+            return true;
+        }
+
         let old_scroll_offsets = stacking_context_tree
             .as_ref()
             .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());

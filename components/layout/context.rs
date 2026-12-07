@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
@@ -29,6 +30,8 @@ use style_traits::DevicePixel;
 use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
+
+use crate::fragment_tree::BoxFragment;
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -62,6 +65,15 @@ pub(crate) struct LayoutContext<'a> {
 
     /// The device dimensions on which this layout is running, in device pixels.
     pub device_size: Size2D<f32, DevicePixel>,
+
+    /// Partii: box fragments of elements whose style changed in a transform-only way in this
+    /// restyle (see `ServoRestyleDamage::is_transform_only_change`), for an in-place stacking
+    /// context tree update.
+    pub transform_only_fragments: Mutex<Vec<Arc<BoxFragment>>>,
+
+    /// Partii: set when some element's damage needs a new stacking context tree for any other
+    /// reason, so the tree must be rebuilt.
+    pub stacking_context_damage_not_transform_only: AtomicBool,
 }
 
 impl LayoutContext<'_> {

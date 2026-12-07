@@ -42,7 +42,7 @@ use crate::display_list::conversions::ToWebRender;
 use crate::display_list::{BuilderForBoxFragment, offset_radii};
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, ContainingBlockCalculation, ContainingBlockManager,
-    Fragment, FragmentFlags, FragmentTree, PositioningFragment,
+    Fragment, FragmentFlags, FragmentTree, PositioningFragment, ReferenceFrameRecord,
 };
 use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
@@ -122,6 +122,31 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Partii: a process-unique number for this tree, recorded on fragments that created
+    /// reference frames in it (see [`ReferenceFrameRecord`]).
+    pub(crate) generation: u64,
+
+    /// Partii: the scroll frames of this tree with the fragment each one scrolls, so an
+    /// in-place transform update can refresh their content rects.
+    #[ignore_malloc_size_of = "fragments are measured in the fragment tree"]
+    pub(crate) scroll_frames: Vec<(ScrollTreeNodeId, Arc<BoxFragment>)>,
+
+    /// Partii: whether this tree has sticky frames (an in-place update does not refresh them).
+    pub(crate) has_sticky_frames: bool,
+}
+
+/// Partii: source of [`StackingContextTree::generation`].
+static STACKING_CONTEXT_TREE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Partii: `PARTII_SC_IN_PLACE=0` turns off in-place transform updates (always rebuild).
+static IN_PLACE_TRANSFORM_UPDATES: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("PARTII_SC_IN_PLACE").map_or(true, |v| v != "0"));
+
+/// Partii: whether in-place transform updates are enabled (see [`IN_PLACE_TRANSFORM_UPDATES`]).
+pub(crate) fn in_place_transform_updates_enabled() -> bool {
+    *IN_PLACE_TRANSFORM_UPDATES
 }
 
 impl StackingContextTree {
@@ -134,12 +159,7 @@ impl StackingContextTree {
         first_reflow: bool,
         debug: &DiagnosticsLogging,
     ) -> Self {
-        let scrollable_overflow = fragment_tree.scrollable_overflow();
-        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
-        let scroll_area = LayoutSize::from_untyped(Size2D::new(
-            scroll_area.size.width.to_f32_px(),
-            scroll_area.size.height.to_f32_px(),
-        ));
+        let scroll_area = Self::root_scroll_area(fragment_tree);
 
         let viewport_size = viewport_details.layout_size();
         let paint_info = PaintDisplayListInfo::new(
@@ -188,6 +208,10 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            generation: STACKING_CONTEXT_TREE_GENERATION
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            scroll_frames: Vec::new(),
+            has_sticky_frames: false,
         };
 
         let text_decorations = Default::default();
@@ -214,6 +238,84 @@ impl StackingContextTree {
         }
 
         stacking_context_tree
+    }
+
+    /// The scrollable area of the root scroll frame for `fragment_tree`, as [`Self::new`]
+    /// computes it.
+    fn root_scroll_area(fragment_tree: &FragmentTree) -> LayoutSize {
+        let scrollable_overflow = fragment_tree.scrollable_overflow();
+        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
+        LayoutSize::from_untyped(Size2D::new(
+            scroll_area.size.width.to_f32_px(),
+            scroll_area.size.height.to_f32_px(),
+        ))
+    }
+
+    /// Partii: apply transform-only style changes on `fragments` to this tree in place instead
+    /// of rebuilding it: each fragment's reference frame gets its new transform, and every
+    /// scroll frame (the root's included) gets its new scrollable overflow, which transforms
+    /// contribute to. Nothing else in the tree depends on a transform's value: the frame's
+    /// origin, the containing blocks, clips and painting order come from the fragment tree,
+    /// which a transform-only change does not touch.
+    ///
+    /// Returns false, leaving the tree unchanged, when the change is not one this can apply
+    /// (a fragment without a reference frame in this tree, a transform that becomes
+    /// non-invertible or changes the frame's kind, style or origin, sticky frames); the caller
+    /// then rebuilds the tree.
+    pub(crate) fn update_transforms_in_place(
+        &mut self,
+        fragment_tree: &FragmentTree,
+        fragments: &[Arc<BoxFragment>],
+    ) -> bool {
+        if self.has_sticky_frames {
+            return false;
+        }
+        let mut updates = Vec::with_capacity(fragments.len());
+        for fragment in fragments {
+            let Some(record) = fragment.reference_frame_record() else {
+                return false;
+            };
+            if record.generation != self.generation {
+                return false;
+            }
+            let Some(data) = fragment.reference_frame_data_if_necessary(&record.containing_block_rect)
+            else {
+                return false;
+            };
+            if !data.transform.is_invertible() {
+                return false;
+            }
+            let node = self.paint_info.scroll_tree.get_node(record.node);
+            let SpatialTreeNodeInfo::ReferenceFrame(info) = &node.info else {
+                return false;
+            };
+            let style = fragment.style();
+            let transform_style = style.used_transform_style(fragment.base.flags).to_webrender();
+            if info.origin != data.origin.to_webrender() ||
+                std::mem::discriminant(&info.kind) != std::mem::discriminant(&data.kind) ||
+                std::mem::discriminant(&info.transform_style) !=
+                    std::mem::discriminant(&transform_style)
+            {
+                return false;
+            }
+            updates.push((record.node, data.transform));
+        }
+
+        let scroll_tree = &mut self.paint_info.scroll_tree;
+        for (node, transform) in updates {
+            scroll_tree.set_reference_frame_transform(node, transform.into());
+        }
+        for (node, fragment) in &self.scroll_frames {
+            scroll_tree.set_scroll_content_rect(*node, fragment.scrollable_overflow().to_webrender());
+        }
+        let scroll_area = Self::root_scroll_area(fragment_tree);
+        self.paint_info.content_size = scroll_area;
+        scroll_tree.set_scroll_content_rect(
+            self.paint_info.root_scroll_node_id,
+            LayoutRect::from_origin_and_size(LayoutPoint::zero(), scroll_area),
+        );
+        scroll_tree.invalidate_all_cached_transforms();
+        true
     }
 
     fn push_reference_frame(
@@ -649,6 +751,11 @@ impl BoxFragment {
             reference_frame_data.transform,
             reference_frame_data.kind,
         );
+        self.set_reference_frame_record(ReferenceFrameRecord {
+            generation: stacking_context_tree.generation,
+            node: new_spatial_id,
+            containing_block_rect: containing_block.rect,
+        });
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -1083,6 +1190,9 @@ impl BoxFragmentWithStyle<'_> {
             sensitivity,
             touch_action,
         );
+        stacking_context_tree
+            .scroll_frames
+            .push((scroll_tree_node_id, self.box_fragment.clone()));
 
         Some(OverflowFrameData {
             clip_id,
@@ -1246,6 +1356,7 @@ impl BoxFragment {
             offsets.left.non_auto().map(|v| v.to_f32_px()),
         );
 
+        stacking_context_tree.has_sticky_frames = true;
         let sticky_node_id = stacking_context_tree.define_sticky_frame(
             parent_scroll_node_id,
             frame_rect,

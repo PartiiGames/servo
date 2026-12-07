@@ -2889,6 +2889,31 @@ pub(crate) fn restyle_damage_${effect_name} (old: &ComputedValues, new: &Compute
     false
 }
 % endfor
+
+<% transform_family = ["transform", "rotate", "translate", "scale", "transform_origin"] %>
+/// Partii: whether any `recalculate_overflow` longhand other than the transform family
+/// (transform, rotate, translate, scale, transform-origin) differs between `old` and `new`.
+pub(crate) fn restyle_damage_recalculate_overflow_non_transform(old: &ComputedValues, new: &ComputedValues) -> bool {
+    % for style_struct in data.active_style_structs():
+        <% longhands_affected = ["recalculate_overflow" in longhand.servo_restyle_damage.split() and longhand.ident not in transform_family for longhand in style_struct.longhands if not longhand.logical] %>
+        % if any(longhands_affected):
+        let old_${style_struct.name_lower} = old.get_${style_struct.name_lower}();
+        let new_${style_struct.name_lower} = new.get_${style_struct.name_lower}();
+        if !std::ptr::eq(old_${style_struct.name_lower}, new_${style_struct.name_lower}) {
+            if
+            % for longhand in style_struct.longhands:
+            % if "recalculate_overflow" in longhand.servo_restyle_damage.split() and not longhand.logical and longhand.ident not in transform_family:
+                old_${style_struct.name_lower}.${longhand.ident} != new_${style_struct.name_lower}.${longhand.ident} ||
+            % endif
+            % endfor
+            false {
+                return true;
+            }
+        }
+        % endif
+    % endfor
+    false
+}
 % endif
 
 ## Descriptor types for @-rules like @font-face and @counter-style.

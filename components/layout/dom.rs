@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
@@ -16,7 +17,7 @@ use servo_base::text::{AssumeUnder4GB, RangeAny, Utf32CodeUnits};
 use smallvec::SmallVec;
 use style::context::SharedStyleContext;
 use style::properties::ComputedValues;
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
 use web_atoms::{local_name, ns};
 
@@ -27,7 +28,7 @@ use crate::flexbox::FlexLevelBox;
 use crate::flow::inline::text_run::TextRun;
 use crate::flow::inline::{InlineItem, SharedInlineStyles, WeakInlineItem};
 use crate::flow::{BlockLevelBox, BlockLevelCreator};
-use crate::fragment_tree::{Fragment, FragmentFlags};
+use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags};
 use crate::geom::PhysicalSize;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, VideoInfo};
@@ -101,6 +102,45 @@ impl InnerDOMLayoutData {
                 .borrow()
                 .repair_style(&node_with_pseudo, context);
         }
+    }
+
+    /// Partii: if this node's style change (its boxes' style against `new_style`) is
+    /// transform-only, push its box fragments to `out` and return true. Conservative: false
+    /// for nodes with pseudo-element boxes or fragments styled by something else.
+    fn transform_only_change_fragments(
+        &self,
+        new_style: &ServoArc<ComputedValues>,
+        out: &mut Vec<Arc<BoxFragment>>,
+    ) -> bool {
+        if !self.pseudo_boxes.is_empty() {
+            return false;
+        }
+        let self_box = self.self_box.borrow();
+        let Some(layout_box) = self_box.as_ref() else {
+            return false;
+        };
+        layout_box
+            .with_base(|base| {
+                if !RestyleDamage::is_transform_only_change(&base.style, new_style) {
+                    return false;
+                }
+                let start = out.len();
+                for fragment in base.fragments().iter() {
+                    match fragment {
+                        Fragment::Box(box_fragment) | Fragment::Float(box_fragment)
+                            if ServoArc::ptr_eq(&*box_fragment.style(), &base.style) =>
+                        {
+                            out.push(box_fragment.clone())
+                        },
+                        _ => {
+                            out.truncate(start);
+                            return false;
+                        },
+                    }
+                }
+                true
+            })
+            .unwrap_or(false)
     }
 
     fn with_layout_box_base(&self, callback: impl FnOnce(&LayoutBoxBase)) {
@@ -454,6 +494,14 @@ pub(crate) trait NodeExt<'dom> {
 
     fn repair_style(&self, context: &SharedStyleContext);
 
+    /// Partii: see `InnerDOMLayoutData::transform_only_change_fragments`. Call before
+    /// [`Self::repair_style`].
+    fn transform_only_change_fragments(
+        &self,
+        context: &SharedStyleContext,
+        out: &mut Vec<Arc<BoxFragment>>,
+    ) -> bool;
+
     /// Whether or not this node isolates downward flowing box tree rebuild damage and
     /// fragment tree layout cache damage. Roughly, this corresponds to independent
     /// formatting context boundaries.
@@ -697,6 +745,17 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         if let Some(layout_data) = self.inner_layout_data() {
             layout_data.repair_style(self, context);
         }
+    }
+
+    fn transform_only_change_fragments(
+        &self,
+        context: &SharedStyleContext,
+        out: &mut Vec<Arc<BoxFragment>>,
+    ) -> bool {
+        let Some(layout_data) = self.inner_layout_data() else {
+            return false;
+        };
+        layout_data.transform_only_change_fragments(&self.style(context), out)
     }
 
     fn isolates_damage_for_damage_propagation(&self) -> bool {

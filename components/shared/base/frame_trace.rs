@@ -60,6 +60,9 @@ pub enum Phase {
     LayoutBoxTree = 22,
     LayoutFragments = 23,
     LayoutStackingContext = 24,
+    /// Partii: a transform-only stacking context tree update in place (nested in
+    /// `LayoutStackingContext`; when it runs, the tree is not rebuilt).
+    LayoutStackingContextInPlace = 25,
     /// The paint thread handling its messages (display lists, frame-ready, input).
     PaintMsg = 30,
     /// WebRender's `Renderer::update`: taking built frames, resource updates.

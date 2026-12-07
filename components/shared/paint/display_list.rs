@@ -817,6 +817,46 @@ impl ScrollTree {
         }
     }
 
+    /// Partii: set the transform of an existing reference frame node in place (layout's
+    /// transform-only update). Returns false, changing nothing, if `id` is not a reference
+    /// frame. Call [`Self::invalidate_all_cached_transforms`] after the last update.
+    pub fn set_reference_frame_transform(
+        &mut self,
+        id: ScrollTreeNodeId,
+        transform: FastLayoutTransform,
+    ) -> bool {
+        match self.nodes.get_mut(id.index).map(|node| &mut node.info) {
+            Some(SpatialTreeNodeInfo::ReferenceFrame(info)) => {
+                info.transform = transform;
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// Partii: set the content rect of an existing scroll node in place and clamp its offset to
+    /// the new scrollable size, as a rebuilt tree would when old offsets are applied to it.
+    /// Returns false, changing nothing, if `id` is not a scroll node.
+    pub fn set_scroll_content_rect(&mut self, id: ScrollTreeNodeId, content_rect: LayoutRect) -> bool {
+        match self.nodes.get_mut(id.index).map(|node| &mut node.info) {
+            Some(SpatialTreeNodeInfo::Scroll(info)) => {
+                info.content_rect = content_rect;
+                let offset = info.offset;
+                info.offset = LayoutVector2D::zero();
+                info.scroll_to_offset(offset, ScrollType::Script);
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// Partii: drop every node's cached transforms (after in-place transform updates).
+    pub fn invalidate_all_cached_transforms(&self) {
+        for node in &self.nodes {
+            node.transformation_cache.set(None);
+        }
+    }
+
     #[servo_tracing::instrument(name = "ScrollTree::invalidate_cached_transforms", skip_all)]
     fn invalidate_cached_transforms(&self) {
         let Some(root_node) = self.nodes.first() else {
