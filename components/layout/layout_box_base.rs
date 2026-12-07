@@ -142,7 +142,11 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
-        self.style = new_style.clone();
+        // Partii: free a replaced style off the script thread when this was its last reference.
+        style::deferred_drop::defer_computed_values(std::mem::replace(
+            &mut self.style,
+            new_style.clone(),
+        ));
         for fragment in self.fragments.borrow().iter() {
             fragment.repair_style(new_style);
         }

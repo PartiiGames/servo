@@ -76,6 +76,7 @@ pub mod counter_style;
 pub mod custom_properties;
 pub mod custom_properties_map;
 pub mod data;
+pub mod deferred_drop;
 pub mod device;
 pub mod dom;
 pub mod dom_apis;

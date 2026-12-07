@@ -13,6 +13,22 @@ use crate::context::CascadeInputs;
 use crate::context::{ElementCascadeInputs, QuirksMode};
 use crate::context::{SharedStyleContext, StyleContext};
 use crate::data::{ElementData, ElementStyles};
+
+/// Partii: owns an element's replaced styles and hands them to `deferred_drop` when dropped.
+struct DeferDropStyles(ElementStyles);
+
+impl std::ops::Deref for DeferDropStyles {
+    type Target = ElementStyles;
+    fn deref(&self) -> &ElementStyles {
+        &self.0
+    }
+}
+
+impl Drop for DeferDropStyles {
+    fn drop(&mut self) {
+        crate::deferred_drop::defer(std::mem::take(&mut self.0));
+    }
+}
 use crate::dom::TElement;
 #[cfg(feature = "servo")]
 use crate::dom::TNode;
@@ -1030,7 +1046,8 @@ pub trait MatchMethods: TElement {
         );
 
         // First of all, update the styles.
-        let old_styles = data.set_styles(new_styles);
+        // Partii: the replaced styles are freed on the drop thread when this returns (deferred_drop).
+        let old_styles = DeferDropStyles(data.set_styles(new_styles));
 
         let new_primary_style = data.styles.primary.as_ref().unwrap();
 
@@ -1114,7 +1131,7 @@ pub trait MatchMethods: TElement {
         }
 
         // Also, don't do anything if there was no style.
-        let old_primary_style = match old_styles.primary {
+        let old_primary_style = match old_styles.primary.as_ref() {
             Some(s) => s,
             None => return RestyleHint::RECASCADE_SELF,
         };

@@ -433,7 +433,8 @@ impl Fragment {
             Fragment::IFrame(fragment) => &fragment.style,
             Fragment::Float(fragment) => &fragment.style,
         };
-        *shared_style.borrow_mut() = new_style.clone();
+        let old = std::mem::replace(&mut *shared_style.borrow_mut(), new_style.clone());
+        style::deferred_drop::defer_computed_values(old);
     }
 
     pub(crate) fn retrieve_box_fragment(&self) -> Option<RefOrAtomicRef<'_, Arc<BoxFragment>>> {
