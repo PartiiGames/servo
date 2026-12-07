@@ -306,7 +306,10 @@ impl StackingContextTree {
             scroll_tree.set_reference_frame_transform(node, transform.into());
         }
         for (node, fragment) in &self.scroll_frames {
-            scroll_tree.set_scroll_content_rect(*node, fragment.scrollable_overflow().to_webrender());
+            scroll_tree.set_scroll_content_rect(
+                *node,
+                fragment.with_style().scrollable_overflow().to_webrender(),
+            );
         }
         let scroll_area = Self::root_scroll_area(fragment_tree);
         self.paint_info.content_size = scroll_area;
