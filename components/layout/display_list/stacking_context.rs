@@ -150,9 +150,15 @@ pub(crate) fn in_place_transform_updates_enabled() -> bool {
 }
 
 /// Partii: `PARTII_SC_IN_PLACE_LOG=1` counts why in-place transform updates did or did not run
-/// and prints the counts to stderr every 2 s (diagnostics; off by default).
-static SC_DIAG_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("PARTII_SC_IN_PLACE_LOG").is_some_and(|v| v == "1"));
+/// and prints the counts to stderr every 2 s; `=2` also prints one line per stacking context
+/// tree build, `[sc-ev] <unix ms> in_place_ok|full_build`, for the correctness gate's per-step
+/// check (diagnostics; off by default).
+static SC_DIAG_LEVEL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+    std::env::var("PARTII_SC_IN_PLACE_LOG")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+});
 pub(crate) const SC_DIAG_NAMES: [&str; 20] = [
     "in_place_ok", "full_build", "reflow_relayout", "reflow_collected_root", "reflow_not_transform_only",
     "reflow_no_fragments", "reflow_no_tree", "reflow_pending_full", "build_viewport", "upd_sticky",
@@ -164,8 +170,15 @@ static SC_DIAG_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::M
 
 /// Partii: count one event `i` of [`SC_DIAG_NAMES`] (no-op unless `PARTII_SC_IN_PLACE_LOG=1`).
 pub(crate) fn sc_diag(i: usize) {
-    if !*SC_DIAG_ON {
+    let level = *SC_DIAG_LEVEL;
+    if level == 0 {
         return;
+    }
+    if level >= 2 && i <= 1 {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        eprintln!("[sc-ev] {ms} {}", SC_DIAG_NAMES[i]);
     }
     SC_DIAG[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut last = SC_DIAG_LAST.lock().unwrap();
