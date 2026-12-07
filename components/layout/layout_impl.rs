@@ -88,7 +88,7 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, VisibilityTest,
-    in_place_transform_updates_enabled,
+    in_place_transform_updates_enabled, sc_diag,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -1519,6 +1519,22 @@ impl LayoutThread {
                 pending.get_or_insert_with(Vec::new).extend(fragments);
             } else {
                 *pending = None;
+                sc_diag(if damage.contains(LayoutDamage::Relayout) {
+                    2
+                } else if damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                    3
+                } else if layout_context
+                    .stacking_context_damage_not_transform_only
+                    .load(Ordering::Relaxed)
+                {
+                    4
+                } else if !in_place && self.stacking_context_tree.borrow().is_none() {
+                    6
+                } else if !in_place {
+                    5
+                } else {
+                    7
+                });
             }
             self.need_new_stacking_context_tree.set(true);
         }
@@ -1651,6 +1667,13 @@ impl LayoutThread {
 
         // Partii: transform-only changes since the last tree: update it in place.
         let transform_only_updates = self.transform_only_updates.borrow_mut().take();
+        if transform_only_updates.is_some() &&
+            !stacking_context_tree
+                .as_ref()
+                .is_some_and(|tree| tree.paint_info.viewport_details == viewport_details)
+        {
+            sc_diag(8);
+        }
         if let Some(fragments) = transform_only_updates &&
             let Some(tree) = stacking_context_tree.as_mut() &&
             tree.paint_info.viewport_details == viewport_details &&
@@ -1662,11 +1685,13 @@ impl LayoutThread {
             }
         {
             tree.paint_info.first_reflow = !self.have_ever_generated_display_list.get();
+            sc_diag(0);
             self.need_new_stacking_context_tree.set(false);
             assert!(self.need_new_display_list.get());
             return true;
         }
 
+        sc_diag(1);
         let old_scroll_offsets = stacking_context_tree
             .as_ref()
             .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());

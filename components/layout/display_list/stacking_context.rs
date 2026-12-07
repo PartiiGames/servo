@@ -149,6 +149,41 @@ pub(crate) fn in_place_transform_updates_enabled() -> bool {
     *IN_PLACE_TRANSFORM_UPDATES
 }
 
+/// Partii: `PARTII_SC_IN_PLACE_LOG=1` counts why in-place transform updates did or did not run
+/// and prints the counts to stderr every 2 s (diagnostics; off by default).
+static SC_DIAG_ON: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("PARTII_SC_IN_PLACE_LOG").is_some_and(|v| v == "1"));
+pub(crate) const SC_DIAG_NAMES: [&str; 20] = [
+    "in_place_ok", "full_build", "reflow_relayout", "reflow_collected_root", "reflow_not_transform_only",
+    "reflow_no_fragments", "reflow_no_tree", "reflow_pending_full", "build_viewport", "upd_sticky",
+    "upd_no_record", "upd_generation", "upd_no_ref_frame_data", "upd_not_invertible", "upd_node_not_ref_frame",
+    "upd_origin_kind_style", "el_modes", "el_no_box_or_pseudo", "el_style_not_transform_only", "el_fragment_mismatch",
+];
+static SC_DIAG: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+static SC_DIAG_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Partii: count one event `i` of [`SC_DIAG_NAMES`] (no-op unless `PARTII_SC_IN_PLACE_LOG=1`).
+pub(crate) fn sc_diag(i: usize) {
+    if !*SC_DIAG_ON {
+        return;
+    }
+    SC_DIAG[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut last = SC_DIAG_LAST.lock().unwrap();
+    let now = std::time::Instant::now();
+    if last.is_none_or(|t| now.duration_since(t).as_secs_f64() >= 2.0) {
+        *last = Some(now);
+        let counts: Vec<String> = SC_DIAG
+            .iter()
+            .zip(SC_DIAG_NAMES)
+            .filter_map(|(c, n)| {
+                let v = c.load(std::sync::atomic::Ordering::Relaxed);
+                (v > 0).then(|| format!("{n}={v}"))
+            })
+            .collect();
+        eprintln!("[sc-in-place] {}", counts.join(" "));
+    }
+}
+
 impl StackingContextTree {
     /// Create a new [DisplayList] given the dimensions of the layout and the WebRender
     /// pipeline id.
@@ -268,25 +303,31 @@ impl StackingContextTree {
         fragments: &[Arc<BoxFragment>],
     ) -> bool {
         if self.has_sticky_frames {
+            sc_diag(9);
             return false;
         }
         let mut updates = Vec::with_capacity(fragments.len());
         for fragment in fragments {
             let Some(record) = fragment.reference_frame_record() else {
+                sc_diag(10);
                 return false;
             };
             if record.generation != self.generation {
+                sc_diag(11);
                 return false;
             }
             let Some(data) = fragment.reference_frame_data_if_necessary(&record.containing_block_rect)
             else {
+                sc_diag(12);
                 return false;
             };
             if !data.transform.is_invertible() {
+                sc_diag(13);
                 return false;
             }
             let node = self.paint_info.scroll_tree.get_node(record.node);
             let SpatialTreeNodeInfo::ReferenceFrame(info) = &node.info else {
+                sc_diag(14);
                 return false;
             };
             let style = fragment.style();
@@ -296,6 +337,7 @@ impl StackingContextTree {
                 std::mem::discriminant(&info.transform_style) !=
                     std::mem::discriminant(&transform_style)
             {
+                sc_diag(15);
                 return false;
             }
             updates.push((record.node, data.transform));

@@ -471,6 +471,9 @@ impl<'a> ElementDamageSet<'a> {
                         .lock()
                         .extend(fragments);
                 } else {
+                    if self.on_element.only_layout_modes() != LayoutDamage::RecalculateOverflow {
+                        crate::display_list::sc_diag(16);
+                    }
                     layout_context
                         .stacking_context_damage_not_transform_only
                         .store(true, std::sync::atomic::Ordering::Relaxed);

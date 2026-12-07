@@ -23,6 +23,7 @@ use web_atoms::{local_name, ns};
 
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::context::LayoutContext;
+use crate::display_list::sc_diag;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::flexbox::FlexLevelBox;
 use crate::flow::inline::text_run::TextRun;
@@ -113,15 +114,18 @@ impl InnerDOMLayoutData {
         out: &mut Vec<Arc<BoxFragment>>,
     ) -> bool {
         if !self.pseudo_boxes.is_empty() {
+            sc_diag(17);
             return false;
         }
         let self_box = self.self_box.borrow();
         let Some(layout_box) = self_box.as_ref() else {
+            sc_diag(17);
             return false;
         };
         layout_box
             .with_base(|base| {
                 if !RestyleDamage::is_transform_only_change(&base.style, new_style) {
+                    sc_diag(18);
                     return false;
                 }
                 let start = out.len();
@@ -133,6 +137,7 @@ impl InnerDOMLayoutData {
                             out.push(box_fragment.clone())
                         },
                         _ => {
+                            sc_diag(19);
                             out.truncate(start);
                             return false;
                         },
