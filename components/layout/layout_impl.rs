@@ -1426,6 +1426,7 @@ impl LayoutThread {
         let dirty_root;
         {
             let _span = profile_traits::trace_span!("Styling").entered();
+            let _ft = servo_base::frame_trace::span(servo_base::frame_trace::Phase::LayoutStyle);
 
             let script_dirty_root = unsafe {
                 ServoLayoutNode::new(&restyle.dirty_root.unwrap())
@@ -1470,6 +1471,7 @@ impl LayoutThread {
         let mut box_tree = self.box_tree.borrow_mut();
         let mut layout_roots = Vec::new();
         let damage = {
+            let _ft = servo_base::frame_trace::span(servo_base::frame_trace::Phase::LayoutBoxTree);
             let box_tree = &mut *box_tree;
             let mut compute_damage_and_build_box_tree = || {
                 compute_damage_and_rebuild_box_tree(
@@ -1531,6 +1533,7 @@ impl LayoutThread {
                 insert_accessibility_damage_if_necessary(layout_root.node());
             }
 
+            let _ft = servo_base::frame_trace::span(servo_base::frame_trace::Phase::LayoutFragments);
             if layout_roots
                 .iter()
                 .all(|layout_root| layout_root.try_layout(&layout_context))
@@ -1561,6 +1564,7 @@ impl LayoutThread {
                 .unwrap()
                 .layout(recalc_style_traversal.context(), viewport_size)
         };
+        let _ft = servo_base::frame_trace::span(servo_base::frame_trace::Phase::LayoutFragments);
         let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
             pool.install(run_layout)
         } else {
@@ -1610,6 +1614,7 @@ impl LayoutThread {
 
     #[servo_tracing::instrument(name = "Stacking Context Tree Construction", skip_all)]
     fn build_stacking_context_tree(&self, viewport_details: ViewportDetails) -> bool {
+        let _ft = servo_base::frame_trace::span(servo_base::frame_trace::Phase::LayoutStackingContext);
         let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
             return false;
         };

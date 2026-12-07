@@ -54,6 +54,12 @@ pub enum Phase {
     /// A blocking receive inside another span (a synchronous reply: WebGL getters, storage, ...).
     IpcWait = 19,
     ImageDecode = 20,
+    /// Layout sub-phases (Partii, MotionMark step 3), nested in `Layout`: the style traversal,
+    /// damage + box tree rebuild, fragment tree layout, and the stacking context tree.
+    LayoutStyle = 21,
+    LayoutBoxTree = 22,
+    LayoutFragments = 23,
+    LayoutStackingContext = 24,
     /// The paint thread handling its messages (display lists, frame-ready, input).
     PaintMsg = 30,
     /// WebRender's `Renderer::update`: taking built frames, resource updates.
