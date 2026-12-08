@@ -465,6 +465,10 @@ pub struct Preferences {
     /// grid of this rate, as a display's vsync would; a slow frame starts the next one at once.
     /// The fallback rAF tick for animation frames that build no display list uses it too.
     pub shell_refresh_rate_hz: i64,
+    /// Partii (startup cut 2): a folder for the on-disk tier of the module stencil cache (compiled module
+    /// scripts, keyed by the engine's build id, the module's URL and its source text). Empty: no disk tier
+    /// (the in-memory tier still runs). The embedder points it inside its own profile folder only.
+    pub partii_stencil_cache_dir: String,
     pub webgl_testing_context_creation_error: bool,
     /// Maximum number of workers for the main thread pool
     pub thread_pool_workers_max: u64,
@@ -690,6 +694,7 @@ impl Preferences {
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
             shell_refresh_rate_hz: 60,
+            partii_stencil_cache_dir: String::new(),
             log_filter: String::new(),
             thread_pool_workers_max: 4,
             thread_pool_async_runtime_workers_max: 6,
