@@ -194,6 +194,9 @@ enum Msg {
         MediaStreamId,
     ),
     SetDirection(TransceiverId, RtpDirection),
+    /// The transceiver was made by addTrack: a remote offer's new m-line of its kind may take it
+    /// (webrtc-pc "set the RTCSessionDescription", step: an addTrack transceiver with no mid).
+    FromAddTrack(TransceiverId),
     Stop(TransceiverId),
     ReplaceTrack(TransceiverId, Option<MediaStreamId>, ResultCallback<()>),
     Stats(Box<dyn FnOnce(Vec<RtpStats>) + Send>),
@@ -331,6 +334,9 @@ impl WebRtcControllerBackend for Str0mController {
     fn set_direction(&mut self, id: TransceiverId, direction: RtpDirection) -> WebRtcResult {
         self.send(Msg::SetDirection(id, direction))
     }
+    fn mark_add_track(&mut self, id: TransceiverId) -> WebRtcResult {
+        self.send(Msg::FromAddTrack(id))
+    }
     fn stop_transceiver(&mut self, id: TransceiverId) -> WebRtcResult {
         self.send(Msg::Stop(id))
     }
@@ -445,6 +451,8 @@ struct Tr {
     stop_requested: bool,
     stopped: bool,
     added_by_remote: bool,
+    /// Made by addTrack (not addTransceiver): a remote offer may associate it.
+    from_add_track: bool,
     send: Option<SendSide>,
     encoder: Option<OpusEncoder>,
     samples_sent: u64,
@@ -479,6 +487,7 @@ impl Tr {
             stop_requested: false,
             stopped: false,
             added_by_remote: false,
+            from_add_track: false,
             send: None,
             encoder: None,
             samples_sent: 0,
@@ -542,6 +551,69 @@ fn receives(d: Option<RtpDirection>) -> bool {
 
 fn sends(d: Option<RtpDirection>) -> bool {
     matches!(d, Some(RtpDirection::SendRecv | RtpDirection::SendOnly))
+}
+
+/// What both allow: sending only if both send, receiving only if both receive.
+fn intersect(a: Direction, b: Direction) -> Direction {
+    match (
+        a.is_sending() && b.is_sending(),
+        a.is_receiving() && b.is_receiving(),
+    ) {
+        (true, true) => Direction::SendRecv,
+        (true, false) => Direction::SendOnly,
+        (false, true) => Direction::RecvOnly,
+        (false, false) => Direction::Inactive,
+    }
+}
+
+/// The mids of a description's m-lines (a=mid:), in order.
+fn offer_mids(sdp: &str) -> Vec<Mid> {
+    sdp.lines()
+        .filter_map(|l| l.trim_end().strip_prefix("a=mid:"))
+        .map(|m| Mid::from(m.trim()))
+        .collect()
+}
+
+/// The description with each listed m-line's direction attribute set (by its a=mid:).
+fn set_sdp_directions(sdp: &str, dirs: &[(String, Direction)]) -> String {
+    let attr = |d: Direction| match d {
+        Direction::SendRecv => "a=sendrecv",
+        Direction::SendOnly => "a=sendonly",
+        Direction::RecvOnly => "a=recvonly",
+        Direction::Inactive => "a=inactive",
+    };
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = sdp.split(eol).collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with("m=") {
+            out.push(lines[i].to_owned());
+            i += 1;
+            continue;
+        }
+        let end = (i + 1..lines.len())
+            .find(|&j| lines[j].starts_with("m="))
+            .unwrap_or(lines.len());
+        let sec = &lines[i..end];
+        let mid = sec.iter().find_map(|l| l.strip_prefix("a=mid:"));
+        let want = mid.and_then(|m| dirs.iter().find(|(x, _)| x == m.trim()).map(|(_, d)| *d));
+        let is_dir = |l: &str| matches!(l, "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive");
+        match want {
+            Some(d) if sec.iter().any(|l| is_dir(l)) => {
+                out.extend(sec.iter().map(|l| if is_dir(l) { attr(d).to_owned() } else { (*l).to_owned() }))
+            },
+            Some(d) => {
+                // No direction line (sendrecv by default): add one after the m= line.
+                out.push(sec[0].to_owned());
+                out.push(attr(d).to_owned());
+                out.extend(sec[1..].iter().map(|l| (*l).to_owned()));
+            },
+            None => out.extend(sec.iter().map(|l| (*l).to_owned())),
+        }
+        i = end;
+    }
+    out.join(eol)
 }
 
 /// A remote track's source: decoded Opus, 48 kHz mono.
@@ -733,6 +805,11 @@ struct Peer {
     pending: Option<(SdpPendingOffer, Vec<(TransceiverId, Mid)>)>,
     last_local: Option<SessionDescription>,
     answer: Option<String>,
+    /// The remote offer's mids with the direction the offer allows us (its own, inverted): the
+    /// answer's direction for each is that intersected with the transceiver's direction, worked
+    /// out again at createAnswer and setLocalDescription so direction/replaceTrack/addTrack after
+    /// setRemoteDescription count, as in browsers.
+    offered: Vec<(Mid, Direction)>,
     /// G7: warned once that a remote description gave str0m no candidate (ICE can't pair).
     warned_no_remote_candidates: bool,
     signaling: SignalingState,
@@ -786,6 +863,7 @@ impl Peer {
             pending: None,
             last_local: None,
             answer: None,
+            offered: vec![],
             warned_no_remote_candidates: false,
             signaling: SignalingState::Stable,
             pc_state: PeerConnectionState::New,
@@ -964,6 +1042,25 @@ impl Peer {
             },
             Event::MediaAdded(m) => {
                 if self.trs.iter().any(|t| t.mid == Some(m.mid)) {
+                    return;
+                }
+                // An addTrack transceiver of this kind with no mid yet takes the m-line, so its
+                // track is sent in the answer (webrtc-pc; Chrome and Firefox do the same).
+                let kind = if m.kind == MediaKind::Audio {
+                    MediaStreamType::Audio
+                } else {
+                    MediaStreamType::Video
+                };
+                if let Some(t) = self.trs.iter_mut().find(|t| {
+                    t.from_add_track &&
+                        t.mid.is_none() &&
+                        !t.negotiated &&
+                        !t.stopped &&
+                        !t.stop_requested &&
+                        t.kind == kind
+                }) {
+                    t.mid = Some(m.mid);
+                    t.negotiated = true;
                     return;
                 }
                 if m.kind != MediaKind::Audio {
@@ -1231,8 +1328,7 @@ impl Peer {
                 let r = if ty == SdpType::Offer {
                     self.create_offer()
                 } else {
-                    self.answer
-                        .clone()
+                    self.make_answer()
                         .map(|sdp| SessionDescription {
                             type_: SdpType::Answer,
                             sdp,
@@ -1257,6 +1353,11 @@ impl Peer {
             Msg::SetDirection(id, d) => {
                 if let Some(t) = self.trs.iter_mut().find(|t| t.id == id) {
                     t.direction = d;
+                }
+            },
+            Msg::FromAddTrack(id) => {
+                if let Some(t) = self.trs.iter_mut().find(|t| t.id == id) {
+                    t.from_add_track = true;
                 }
             },
             Msg::Stop(id) => {
@@ -1603,10 +1704,11 @@ impl Peer {
                 Ok(())
             },
             (DescriptionType::Local, SdpType::Answer) => {
-                if self.answer.is_none() {
+                if self.make_answer().is_none() {
                     return Err("InvalidStateError: no remote offer".into());
                 }
                 self.last_local = Some(desc);
+                self.offered.clear();
                 self.answer = None;
                 let fire = self.refresh_directions();
                 self.set_signaling(SignalingState::Stable);
@@ -1669,7 +1771,12 @@ impl Peer {
                 for line in named {
                     self.add_remote_candidate(&line);
                 }
-                self.answer = Some(self.scrub_sdp(&answer.to_sdp_string()));
+                self.offered = offer_mids(&sdp)
+                    .into_iter()
+                    .filter_map(|mid| self.rtc.media(mid).map(|m| (mid, m.direction())))
+                    .collect();
+                self.answer = Some(answer.to_sdp_string());
+                self.make_answer();
                 self.set_signaling(SignalingState::HaveRemoteOffer);
                 // New m-lines are known now (MediaAdded): ontrack fires for them before the
                 // promise resolves, as in browsers.
@@ -1685,6 +1792,30 @@ impl Peer {
             },
             (_, SdpType::Pranswer) => Err("pranswer is not supported".into()),
         }
+    }
+
+    /// The answer to the current remote offer as script sees it: each m-line's direction is what
+    /// the offer allows intersected with its transceiver's direction (a remote-made transceiver is
+    /// recvonly until script sets it or addTrack takes it), applied to the session too, so we
+    /// never claim to send on a line we have nothing for. None: no remote offer.
+    fn make_answer(&mut self) -> Option<String> {
+        let raw = self.answer.clone()?;
+        let mut dirs = vec![];
+        for &(mid, offered) in &self.offered {
+            let want = self
+                .trs
+                .iter()
+                .find(|t| t.mid == Some(mid) && !t.stopped)
+                .map(|t| to_str0m(t.direction))
+                .unwrap_or(offered);
+            let d = intersect(offered, want);
+            if self.rtc.media(mid).is_some_and(|m| m.direction() != d) {
+                // Session state only: the change belongs to this answer, no new offer.
+                self.rtc.sdp_api().set_direction(mid, d);
+            }
+            dirs.push((mid.to_string(), d));
+        }
+        Some(self.scrub_sdp(&set_sdp_directions(&raw, &dirs)))
     }
 
     fn stats(&self) -> Vec<RtpStats> {
@@ -1757,6 +1888,18 @@ impl Peer {
 #[cfg(test)]
 mod scrub_tests {
     use super::*;
+
+    #[test]
+    fn answer_directions_follow_the_transceiver() {
+        assert_eq!(intersect(Direction::SendRecv, Direction::RecvOnly), Direction::RecvOnly);
+        assert_eq!(intersect(Direction::SendRecv, Direction::SendRecv), Direction::SendRecv);
+        assert_eq!(intersect(Direction::RecvOnly, Direction::SendRecv), Direction::RecvOnly);
+        assert_eq!(intersect(Direction::SendOnly, Direction::RecvOnly), Direction::Inactive);
+        let s = "v=0\r\nm=audio 9 X 111\r\na=mid:0\r\na=sendrecv\r\nm=audio 9 X 111\r\na=mid:1\r\na=sendrecv\r\nm=audio 9 X 111\r\na=mid:2\r\n";
+        let out = set_sdp_directions(s, &[("0".into(), Direction::RecvOnly), ("2".into(), Direction::SendOnly)]);
+        assert_eq!(out, "v=0\r\nm=audio 9 X 111\r\na=mid:0\r\na=recvonly\r\nm=audio 9 X 111\r\na=mid:1\r\na=sendrecv\r\nm=audio 9 X 111\r\na=sendonly\r\na=mid:2\r\n");
+        assert_eq!(offer_mids(s).iter().map(|m| m.to_string()).collect::<Vec<_>>(), ["0", "1", "2"]);
+    }
 
     const NAME: &str = "0a1b2c3d-1111-4222-8333-444455556666.local";
 

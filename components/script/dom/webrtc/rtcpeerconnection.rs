@@ -1023,12 +1023,32 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         {
             return Err(Error::InvalidAccess(None));
         }
+        // webrtc-pc addTrack step 7: a transceiver of the track's kind that has never sent (one a
+        // remote offer made, typically) takes the track, so the answer can send it.
+        let reuse = self
+            .transceivers
+            .borrow()
+            .iter()
+            .find(|t| t.reusable_for_add_track() && t.receiver().Track().ty() == track.ty())
+            .map(|t| DomRoot::from_ref(&**t));
+        if let Some(t) = reuse {
+            let sender = t.sender();
+            sender.set_track(track);
+            if let Some(c) = self.controller.borrow().as_ref() {
+                c.replace_track(t.id(), Some(track.id()), Box::new(|_| {}));
+            }
+            t.start_sending();
+            return Ok(sender);
+        }
         let t = self.add_transceiver(
             cx,
             track.ty(),
             Some(track),
             RTCRtpTransceiverDirection::Sendrecv,
         );
+        if let Some(c) = self.controller.borrow().as_ref() {
+            c.mark_add_track(t.id());
+        }
         Ok(t.sender())
     }
 
