@@ -185,8 +185,15 @@ impl RTCDataChannel {
     pub(crate) fn on_error(&self, cx: &mut CurrentRealm, error: WebRtcError) {
         let global = self.global();
         let window = global.as_window();
+        // The backend marks a transport failure ("sctp-failure: ...", the peer closed the connection).
+        let WebRtcError::Backend(ref text) = error;
+        let detail = if text.starts_with("sctp-failure") {
+            RTCErrorDetailType::Sctp_failure
+        } else {
+            RTCErrorDetailType::Data_channel_failure
+        };
         let init = RTCErrorInit {
-            errorDetail: RTCErrorDetailType::Data_channel_failure,
+            errorDetail: detail,
             httpRequestStatusCode: None,
             receivedAlert: None,
             sctpCauseCode: None,

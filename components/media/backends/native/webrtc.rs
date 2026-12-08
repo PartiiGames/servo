@@ -1164,6 +1164,23 @@ impl Peer {
                 }
             },
             Event::ChannelBufferedAmountLow(_) => self.flush_channels(),
+            Event::Closed => {
+                // The peer closed (DTLS close_notify, or the SCTP association went): every channel still
+                // open fails with sctp-failure, then closes (webrtc-pc "transport closed with an error").
+                rtc_dbg!("remote closed the connection ({} channels open)", self.chans.len());
+                for c in std::mem::take(&mut self.chans) {
+                    if c.open {
+                        self.dc_event(
+                            c.dc,
+                            DataChannelEvent::Error(WebRtcError::Backend(
+                                "sctp-failure: the peer closed the connection".into(),
+                            )),
+                        );
+                    }
+                    self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                    self.dc_event(c.dc, DataChannelEvent::Close);
+                }
+            },
             Event::MediaChanged(c) => {
                 if let Some(t) = self.trs.iter_mut().find(|t| t.mid == Some(c.mid)) {
                     t.current = Some(from_str0m(c.direction));
@@ -2145,6 +2162,11 @@ impl Peer {
 
     fn close(&mut self) {
         self.closed = true;
+        // Tell the peer (SCTP shutdown, RTCP BYE, DTLS close_notify) before the sockets go: its
+        // channels then fail and close at once instead of on the consent timeout.
+        if self.rtc.is_alive() && self.rtc.close().is_ok() {
+            let _ = self.drain();
+        }
         self.stop_sockets.store(true, Ordering::Relaxed);
         self.rtc.disconnect();
         for t in &mut self.trs {
