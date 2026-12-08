@@ -39,6 +39,9 @@ uint8_t* partii_stencil_encode(JSContext* cx, JS::Stencil* stencil, size_t* len)
 
 void partii_stencil_buffer_free(uint8_t* p) { free(p); }
 
+// One more reference to a stencil (released with JS::StencilRelease).
+void partii_stencil_addref(JS::Stencil* stencil) { JS::StencilAddRef(stencil); }
+
 // A stencil decoded from bytes (copied; the buffer may be freed after), owned by the caller (one reference), or
 // null: wrong build id, damaged or misaligned data (nothing pending on cx).
 JS::Stencil* partii_stencil_decode(JSContext* cx, const JS::ReadOnlyCompileOptions* options, const uint8_t* data,

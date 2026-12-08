@@ -11,8 +11,10 @@ use js::jsapi::{JSContext, ReadOnlyCompileOptions, Stencil};
 
 #[cfg(partii_gc_shim)]
 unsafe extern "C" {
-    fn partii_stencil_encode(cx: *mut JSContext, stencil: *mut Stencil, len: *mut usize) -> *mut u8;
+    fn partii_stencil_encode(cx: *mut JSContext, stencil: *mut Stencil, len: *mut usize)
+    -> *mut u8;
     fn partii_stencil_buffer_free(p: *mut u8);
+    fn partii_stencil_addref(stencil: *mut Stencil);
     fn partii_stencil_decode(
         cx: *mut JSContext,
         options: *const ReadOnlyCompileOptions,
@@ -48,13 +50,33 @@ pub unsafe fn encode(cx: *mut JSContext, stencil: *mut Stencil) -> Option<Vec<u8
     None
 }
 
+/// Takes one more reference to `stencil` (release it with `StencilRelease`). Returns false (no reference taken)
+/// in a build without the shim.
+///
+/// # Safety
+/// `stencil` is a live stencil.
+#[allow(unsafe_code, unused_variables)]
+pub unsafe fn add_ref(stencil: *mut Stencil) -> bool {
+    #[cfg(partii_gc_shim)]
+    {
+        unsafe { partii_stencil_addref(stencil) };
+        true
+    }
+    #[cfg(not(partii_gc_shim))]
+    false
+}
+
 /// A stencil decoded from `data` (owned by the caller: one reference, release with `StencilRelease`), or null when
 /// the data is from another build (XDR's build-id check), damaged or misaligned.
 ///
 /// # Safety
 /// `cx` is a live context on this thread; `options` live compile options.
 #[allow(unsafe_code, unused_variables)]
-pub unsafe fn decode(cx: *mut JSContext, options: *const ReadOnlyCompileOptions, data: &[u8]) -> *mut Stencil {
+pub unsafe fn decode(
+    cx: *mut JSContext,
+    options: *const ReadOnlyCompileOptions,
+    data: &[u8],
+) -> *mut Stencil {
     #[cfg(partii_gc_shim)]
     {
         unsafe { partii_stencil_decode(cx, options, data.as_ptr(), data.len()) }

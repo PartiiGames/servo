@@ -47,6 +47,49 @@ impl Drop for Entry {
 
 thread_local!(static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) });
 
+/// Partii (startup cut 2): a stencil compiled from source that the disk tier will encode and write later, off the
+/// startup path (boat prototype 12-08: encoding before instantiation made COLD first frames slower on hexii and 3d).
+/// Holds one stencil reference until it is encoded or dropped.
+struct PendingEncode {
+    stencil: *mut Stencil,
+    key: [u8; 32],
+    build_id: Vec<u8>,
+    folders: Vec<super::stencil_disk::Folder>,
+}
+
+impl Drop for PendingEncode {
+    #[expect(unsafe_code)]
+    fn drop(&mut self) {
+        unsafe { StencilRelease(self.stencil) };
+    }
+}
+
+/// The encodes waiting, and when the last one was queued.
+thread_local!(static PENDING: RefCell<(Vec<PendingEncode>, Option<std::time::Instant>)> = const { RefCell::new((Vec::new(), None)) });
+
+/// Encodes wait until no module has been compiled from source for this long (the page has loaded and drawn).
+const ENCODE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Called once per turn of the script thread's event loop: when module compiles have been quiet for ENCODE_QUIET,
+/// encodes one waiting stencil and hands it to the writer thread. A failed encode or write is silent (one debug
+/// line); stencils still waiting when the thread ends are dropped (the next start compiles and queues them again).
+#[expect(unsafe_code)]
+pub(crate) fn encode_pending(cx: &mut js::context::JSContext) {
+    let next = PENDING.with_borrow_mut(|(q, last)| {
+        if q.is_empty() || last.is_some_and(|t| t.elapsed() < ENCODE_QUIET) {
+            return None;
+        }
+        Some(q.remove(0))
+    });
+    let Some(p) = next else { return };
+    let bytes = unsafe { script_bindings::stencil_transcode::encode(cx.raw_cx(), p.stencil) };
+    match bytes {
+        // pack (its sha256 over the stencil) runs on the writer thread, not here.
+        Some(bytes) => super::stencil_disk::write(&p.folders, p.key, p.build_id.clone(), bytes),
+        None => super::stencil_disk::note(format_args!("encode failed: not written")),
+    }
+}
+
 pub(crate) fn enabled() -> bool {
     // Windows ARM64: MSVC returns `already_AddRefed<Stencil>` through a hidden pointer in x8, which a Rust
     // declaration can't express (see compile_to_stencil); no cache there until that call is done in asm or C++.
@@ -166,18 +209,20 @@ pub(crate) unsafe fn compile_module(
                     if s.is_null() {
                         return ptr::null_mut();
                     }
-                    // Encode now (before instantiation and delazification collection); the file is written on a
-                    // background thread.
+                    // Queued: encoded later, off the startup path (encode_pending), with its own reference.
                     if let Some((id, k)) = disk_key {
                         super::stencil_disk::note(format_args!("miss {url}"));
-                        if let Some(bytes) =
-                            unsafe { script_bindings::stencil_transcode::encode(cx.raw_cx(), s) }
-                        {
-                            super::stencil_disk::write(
-                                &disk,
-                                k,
-                                super::stencil_disk::pack(&k, &id, &bytes),
-                            );
+                        if unsafe { script_bindings::stencil_transcode::add_ref(s) } {
+                            let p = PendingEncode {
+                                stencil: s,
+                                key: k,
+                                build_id: id,
+                                folders: disk,
+                            };
+                            PENDING.with_borrow_mut(|(q, last)| {
+                                q.push(p);
+                                *last = Some(std::time::Instant::now());
+                            });
                         }
                     }
                     (s, true)
