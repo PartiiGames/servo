@@ -257,11 +257,17 @@ mod tests {
         crate::runtime::script_runtime::set_build_id_op();
         let fc = unsafe { t::encoder_context_new(8 << 20) };
         assert!(!fc.is_null());
-        let src: String = (0..20000)
+        // Big enough that one encode takes tens of ms in this unoptimized test build (the release app's largest
+        // corpus module encodes in about 25 ms), small enough that the running encode ends within SHUTDOWN_CAP.
+        let src: String = (0..3000)
             .map(|i| format!("export function f{i}(a) {{ return [a, {i}, 'f{i}'].join(); }}\n"))
             .collect();
         let s = unsafe { t::compile_module_for_test(fc, &src) };
         assert!(!s.is_null());
+        let te = Instant::now();
+        let one = unsafe { t::encode_with(fc, s) }.map_or(0, |b| b.len());
+        let one_took = te.elapsed();
+        assert!(one > 0);
         let dir = std::env::temp_dir().join(format!("stencil-enc-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let folders = || {
@@ -296,17 +302,21 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".stencil"))
                 .count()
         });
-        eprintln!("encoder stop took {took:?}, {written} of {N} written");
-        assert!(
-            within,
-            "encoder not stopped within {SHUTDOWN_CAP:?} ({took:?})"
+        eprintln!(
+            "encoder stop took {took:?}, {written} of {N} written (one encode: {one_took:?}, {one} bytes)"
         );
-        assert!(written >= 1 && written < N, "{written} of {N} written");
+        // Release everything and shut the engine down before any assert, so a failed assert can't leave a stencil
+        // alive across JS_ShutDown.
         unsafe {
             StencilRelease(s);
             t::encoder_context_free(fc);
         }
         let _ = std::fs::remove_dir_all(&dir);
         drop(engine);
+        assert!(
+            within,
+            "encoder not stopped within {SHUTDOWN_CAP:?} ({took:?})"
+        );
+        assert!(written >= 1 && written < N, "{written} of {N} written");
     }
 }

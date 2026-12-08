@@ -49,7 +49,16 @@ const MAX_DIR_BYTES: u64 = 512 << 20;
 /// PARTII_STENCIL_DEBUG=1: one stderr line per hit, miss, write and rejection (tests and A/B checks).
 pub(crate) fn note(msg: std::fmt::Arguments) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TIME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var("PARTII_STENCIL_DEBUG").as_deref() == Ok("1")) {
+        // PARTII_STENCIL_DEBUG_TIME=1: " @<unix ms>" at the end (when it happened, against a harness's start time).
+        if *TIME.get_or_init(|| std::env::var("PARTII_STENCIL_DEBUG_TIME").as_deref() == Ok("1")) {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            eprintln!("partii-stencil-cache: {msg} @{ms}");
+            return;
+        }
         eprintln!("partii-stencil-cache: {msg}");
     } else {
         log::debug!("stencil cache: {msg}");
