@@ -400,23 +400,95 @@ impl AudioNodeEngine for AudioBufferSourceNode {
     );
 }
 
-#[derive(Debug, Clone, MallocSizeOf)]
+/// Live sample memory of every [`AudioBuffer`] in the process (gamemem stream, 2026-12-08): the bytes of their
+/// channel vectors (capacity) and how many exist. Each buffer records what it added (`counted`); [`AudioBuffer::account`]
+/// re-measures it after an in-place change of `buffers` (the field is public), clone and drop keep the totals exact.
+/// PARTII_AUDIO_MEM_LOG=<file>: a line "<unix ms> <live bytes> <live buffers>" each time the total moves by >= 4 MiB
+/// since the last line (and the first time it is above 0). Measurement only.
+pub mod live {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    static BYTES: AtomicIsize = AtomicIsize::new(0);
+    static COUNT: AtomicIsize = AtomicIsize::new(0);
+    static LOGGED: AtomicIsize = AtomicIsize::new(-1);
+    const STEP: isize = 4 << 20;
+
+    /// (live bytes, live buffers).
+    pub fn totals() -> (isize, isize) {
+        (BYTES.load(Ordering::Relaxed), COUNT.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn add(bytes: isize, count: isize) {
+        let now = BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let n = COUNT.fetch_add(count, Ordering::Relaxed) + count;
+        static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let Some(path) = PATH.get_or_init(|| std::env::var_os("PARTII_AUDIO_MEM_LOG").map(Into::into)) else {
+            return;
+        };
+        let last = LOGGED.load(Ordering::Relaxed);
+        if (last < 0 && now > 0) || (last >= 0 && (now - last).abs() >= STEP) {
+            if LOGGED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(f, "{t} {now} {n}");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, MallocSizeOf)]
 pub struct AudioBuffer {
     /// Invariant: all buffers must be of the same length
     pub buffers: Vec<Vec<f32>>,
     pub sample_rate: f32,
+    /// The bytes this buffer has added to [`live`] (its channels' capacity when last measured).
+    counted: isize,
+}
+
+impl Clone for AudioBuffer {
+    fn clone(&self) -> Self {
+        Self::counted_new(self.buffers.clone(), self.sample_rate)
+    }
+}
+
+impl Drop for AudioBuffer {
+    fn drop(&mut self) {
+        live::add(-self.counted, -1);
+    }
 }
 
 impl AudioBuffer {
+    fn counted_new(buffers: Vec<Vec<f32>>, sample_rate: f32) -> Self {
+        let mut b = AudioBuffer {
+            buffers,
+            sample_rate,
+            counted: 0,
+        };
+        live::add(0, 1);
+        b.account();
+        b
+    }
+
+    /// Re-measure this buffer's sample memory into [`live`]; call after replacing or growing `buffers` in place.
+    pub fn account(&mut self) {
+        let now: isize = self.buffers.iter().map(|c| c.capacity() * 4).sum::<usize>() as isize;
+        if now != self.counted {
+            live::add(now - self.counted, 0);
+            self.counted = now;
+        }
+    }
+
     pub fn new(chan: u8, len: usize, sample_rate: f32) -> Self {
         assert!(chan > 0);
         let mut buffers = Vec::with_capacity(chan as usize);
         let single = vec![0.; len];
         buffers.resize(chan as usize, single);
-        AudioBuffer {
-            buffers,
-            sample_rate,
-        }
+        Self::counted_new(buffers, sample_rate)
     }
 
     pub fn from_buffers(buffers: Vec<Vec<f32>>, sample_rate: f32) -> Self {
@@ -424,10 +496,7 @@ impl AudioBuffer {
             assert_eq!(buf.len(), buffers[0].len())
         }
 
-        Self {
-            buffers,
-            sample_rate,
-        }
+        Self::counted_new(buffers, sample_rate)
     }
 
     pub fn from_buffer(buffer: Vec<f32>, sample_rate: f32) -> Self {

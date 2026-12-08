@@ -127,6 +127,7 @@ impl AudioBuffer {
                 None => vec![0.; self.length as usize],
             };
         }
+        channels.account();
         *self.shared_channels.borrow_mut() = Some(Arc::new(channels));
     }
 
@@ -179,6 +180,7 @@ impl AudioBuffer {
             let array = channel.get_typed_array().ok()?;
             result.buffers[i] = array.to_vec()?;
         }
+        result.account();
         Some(result)
     }
 
