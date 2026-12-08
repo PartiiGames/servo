@@ -128,19 +128,34 @@ pub(crate) unsafe fn compile_module(
         Some(s) => (s, false),
         None => {
             // Partii (startup cut 2): the on-disk tier (stencil_disk.rs), then the source.
-            let disk = super::stencil_disk::folders();
+            let disk = if super::stencil_disk::cacheable_url(url) {
+                super::stencil_disk::folders()
+            } else {
+                Vec::new()
+            };
             let disk_key = (!disk.is_empty())
                 .then(script_bindings::stencil_transcode::build_id)
                 .filter(|id| !id.is_empty())
                 .map(|id| {
-                    let k = super::stencil_disk::key(&id, url, line, intro.and_then(|c| c.to_str().ok()), source);
+                    let k = super::stencil_disk::key(
+                        &id,
+                        url,
+                        line,
+                        intro.and_then(|c| c.to_str().ok()),
+                        source,
+                    );
                     (id, k)
                 });
             let from_disk = disk_key.as_ref().and_then(|(id, k)| {
                 let (words, range) = super::stencil_disk::read(&disk, k, id)?;
                 let bytes = &super::stencil_disk::bytes_of(&words)[range];
-                let s = unsafe { script_bindings::stencil_transcode::decode(cx.raw_cx(), options, bytes) };
-                super::stencil_disk::note(format_args!("{} {url}", if s.is_null() { "decode failed" } else { "hit" }));
+                let s = unsafe {
+                    script_bindings::stencil_transcode::decode(cx.raw_cx(), options, bytes)
+                };
+                super::stencil_disk::note(format_args!(
+                    "{} {url}",
+                    if s.is_null() { "decode failed" } else { "hit" }
+                ));
                 (!s.is_null()).then_some(s)
             });
             match from_disk {
@@ -155,8 +170,14 @@ pub(crate) unsafe fn compile_module(
                     // background thread.
                     if let Some((id, k)) = disk_key {
                         super::stencil_disk::note(format_args!("miss {url}"));
-                        if let Some(bytes) = unsafe { script_bindings::stencil_transcode::encode(cx.raw_cx(), s) } {
-                            super::stencil_disk::write(&disk, k, super::stencil_disk::pack(&k, &id, &bytes));
+                        if let Some(bytes) =
+                            unsafe { script_bindings::stencil_transcode::encode(cx.raw_cx(), s) }
+                        {
+                            super::stencil_disk::write(
+                                &disk,
+                                k,
+                                super::stencil_disk::pack(&k, &id, &bytes),
+                            );
                         }
                     }
                     (s, true)
@@ -186,8 +207,9 @@ pub(crate) unsafe fn compile_module(
                 source: source.into(),
                 stencil,
             });
-            while c.len() > MAX_ENTRIES ||
-                (c.len() > 1 && c.iter().map(|e| e.source.len()).sum::<usize>() > MAX_SOURCE_BYTES)
+            while c.len() > MAX_ENTRIES
+                || (c.len() > 1
+                    && c.iter().map(|e| e.source.len()).sum::<usize>() > MAX_SOURCE_BYTES)
             {
                 c.remove(0);
             }
