@@ -86,3 +86,11 @@ Patches on top of webrender 0.70.0:
   check that `trace_handles` (and anything else reached from script_bindings/trace.rs's TreeBuilder/XmlTokenizer
   CustomTraceable impls) reads no RefCell/Cell with borrow(), borrow_mut(), take() or replace(); bump the versions
   in Cargo.toml's [patch.crates-io] comment and here. If upstream adopts unguarded reads, drop the vendoring.
+
+`sctp-proto/` is crates.io `sctp-proto 0.10.9` (the version str0m 0.25 locks; MIT OR Apache-2.0), vendored unchanged
+in its own commit and patched in the same way (`[patch.crates-io]`; an embedder workspace patches it too).
+
+Patches on top of sctp-proto 0.10.9:
+- `Stream::packetize`: an empty message (PPI WebRTC String Empty / Binary Empty) is sent as one 0x00 byte (RFC 8831
+  sec. 6.6). Upstream produced no DATA chunk, so `RTCDataChannel.send("")` (and empty ArrayBuffer/Blob) never
+  arrived (WPT RTCDataChannel-send, -bufferedAmount waited on it). str0m's receive side already drops the byte.

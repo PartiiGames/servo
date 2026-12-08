@@ -659,6 +659,19 @@ impl StreamState {
         raw: &Bytes,
         ppi: PayloadProtocolIdentifier,
     ) -> (bool, Vec<ChunkPayloadData>) {
+        // Partii patch: an empty message goes out as one 0x00 byte under the Empty PPI (RFC 8831
+        // sec. 6.6; the receiver drops the byte). Upstream made no chunk at all, so send("") vanished.
+        let empty_byte;
+        let raw = if raw.is_empty()
+            && matches!(
+                ppi,
+                PayloadProtocolIdentifier::StringEmpty | PayloadProtocolIdentifier::BinaryEmpty
+            ) {
+            empty_byte = Bytes::from_static(&[0]);
+            &empty_byte
+        } else {
+            raw
+        };
         let mut i = 0;
         let mut remaining = raw.len();
 
