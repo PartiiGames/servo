@@ -122,7 +122,7 @@ impl RTCDataChannel {
             ready_state: Cell::new(RTCDataChannelState::Connecting),
             buffered_amount: Cell::new(0),
             buffered_amount_low_threshold: Cell::new(0),
-            binary_type: DomRefCell::new(DOMString::from_static("blob")),
+            binary_type: DomRefCell::new(DOMString::from_static("arraybuffer")),
             peer_connection: Dom::from_ref(peer_connection),
             droppable: DroppableRTCDataChannel::new(WeakRef::new(peer_connection), servo_media_id),
         })
@@ -405,11 +405,13 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
+    /// The spec's attribute is the BinaryType enum: any other value is ignored (WPT
+    /// RTCDataChannel-binaryType), never an error. (This used to test `!= "blob" || != "arraybuffer"`,
+    /// always true, so every `binaryType = "arraybuffer"` threw a SyntaxError.)
     fn SetBinaryType(&self, value: DOMString) -> Fallible<()> {
-        if value != "blob" || value != "arraybuffer" {
-            return Err(Error::Syntax(None));
+        if value == "blob" || value == "arraybuffer" {
+            *self.binary_type.borrow_mut() = value;
         }
-        *self.binary_type.borrow_mut() = value;
         Ok(())
     }
 
