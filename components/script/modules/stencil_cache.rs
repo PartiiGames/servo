@@ -127,7 +127,10 @@ pub(crate) unsafe fn compile_module(
     let (stencil, fresh) = match cached {
         Some(s) => (s, false),
         None => {
-            // Partii (startup cut 2): the on-disk tier (stencil_disk.rs), then the source.
+            // Partii (startup cut 2): the on-disk tier (stencil_disk.rs), then the source. With
+            // PARTII_STENCIL_DEBUG=1 a "lookup" line gives this module's key time (folders, build id, the sha256 over
+            // the source) and read time, both on this script thread before the module runs.
+            let t_key = std::time::Instant::now();
             let disk = if super::stencil_disk::cacheable_url(url) {
                 super::stencil_disk::folders()
             } else {
@@ -146,8 +149,20 @@ pub(crate) unsafe fn compile_module(
                     );
                     (id, k)
                 });
-            let from_disk = disk_key.as_ref().and_then(|(id, k)| {
-                let (words, range) = super::stencil_disk::read(&disk, k, id)?;
+            let key_us = t_key.elapsed().as_micros();
+            let t_read = std::time::Instant::now();
+            let found = disk_key
+                .as_ref()
+                .and_then(|(id, k)| super::stencil_disk::read(&disk, k, id));
+            if disk_key.is_some() {
+                super::stencil_disk::note(format_args!(
+                    "lookup {url}: key {key_us} us over {} source bytes, read {} us ({})",
+                    source.len(),
+                    t_read.elapsed().as_micros(),
+                    if found.is_some() { "found" } else { "none" }
+                ));
+            }
+            let from_disk = found.and_then(|(words, range)| {
                 let bytes = &super::stencil_disk::bytes_of(&words)[range];
                 let s = unsafe {
                     script_bindings::stencil_transcode::decode(cx.raw_cx(), options, bytes)
