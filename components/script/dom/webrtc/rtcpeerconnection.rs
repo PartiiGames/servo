@@ -343,7 +343,7 @@ impl RTCPeerConnection {
             let t = match existing {
                 Some(t) => t,
                 None if st.added_by_remote => {
-                    let track = MediaStreamTrack::new(cx, &global, st.receiver_track, st.kind);
+                    let track = MediaStreamTrack::new_remote(cx, &global, st.receiver_track, st.kind);
                     let receiver = RTCRtpReceiver::new(cx, &global, &track);
                     let sender = RTCRtpSender::new(cx, &global, None);
                     let t = RTCRtpTransceiver::new(
@@ -427,7 +427,10 @@ impl RTCPeerConnection {
             },
             "remote audio",
         );
-        let recv_track = MediaStreamTrack::new(cx, &global, recv_id, kind);
+        // Muted from the start, before the track watches it (the backend's own set_muted(true) is
+        // then no change, so no stray `mute` event).
+        recv_src.set_muted(true);
+        let recv_track = MediaStreamTrack::new_remote(cx, &global, recv_id, kind);
         let receiver = RTCRtpReceiver::new(cx, &global, &recv_track);
         let sender = RTCRtpSender::new(cx, &global, track);
         let id = TransceiverId::new();
