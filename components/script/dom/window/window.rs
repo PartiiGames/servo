@@ -2852,6 +2852,8 @@ impl Window {
         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
             return Default::default();
         };
+        // Partii style (2): the stylist is flushed; note whether a selector reads `style`.
+        document.note_style_attribute_dependency_after_reflow(&**self.layout.borrow());
 
         self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
 

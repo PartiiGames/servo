@@ -281,6 +281,17 @@ impl Layout for LayoutThread {
         self.stylist.device()
     }
 
+    fn stylist_might_have_attribute_dependency(&self, name: &style::LocalName) -> bool {
+        self.stylist.iter_origins().any(|(data, _)| {
+            data.might_have_attribute_dependency(name) ||
+                data.might_have_nth_of_attribute_dependency(name) ||
+                !matches!(
+                    data.might_have_attribute_dependency_in_container(name),
+                    style::stylesheets::container_rule::ContainerAttributeDependencyKind::None
+                )
+        })
+    }
+
     fn set_theme(&mut self, theme: Theme) -> bool {
         let theme: PrefersColorScheme = theme.into();
         let device = self.stylist.device_mut();

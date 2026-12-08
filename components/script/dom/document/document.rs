@@ -36,7 +36,7 @@ use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use layout_api::{
-    LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun, ReflowStatistics, RestyleReason,
+    LCPCandidate, Layout, PendingRestyle, ReflowGoal, ReflowPhasesRun, ReflowStatistics, RestyleReason,
     ScrollContainerQueryFlags, TrustedNodeAddress,
 };
 use malloc_size_of::MallocSizeOfOps;
@@ -600,6 +600,10 @@ pub(crate) struct Document {
     shadow_roots: DomRefCell<FxHashSet<Dom<ShadowRoot>>>,
     /// Whether any of the shadow roots need the stylesheets flushed.
     shadow_roots_styles_changed: Cell<bool>,
+    /// Partii style (2): true only when, as of the last reflow, the document's stylist had been
+    /// flushed with every stylesheet and no selector of it can read the `style` attribute (see
+    /// [`Document::style_attribute_snapshot_skippable`]). Starts false: "a selector may read it".
+    style_attribute_unselected: Cell<bool>,
     /// List of registered media controls.
     /// We need to keep this list to allow the media controls to
     /// access the "privileged" document.servoGetMediaControls(id) API,
@@ -4475,6 +4479,7 @@ impl Document {
             delayed_tasks: Default::default(),
             shadow_roots: Default::default(),
             shadow_roots_styles_changed: Cell::new(false),
+            style_attribute_unselected: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             capturing_canvases: Default::default(),
@@ -4975,7 +4980,62 @@ impl Document {
         })
     }
 
+    /// Partii style (2): after a reflow, note whether the `style` attribute can be read by any
+    /// selector of this document. Conservative: "unselected" only when every stylesheet change and
+    /// shadow-root style change has been flushed into the stylist, there are no shadow roots at
+    /// all, and the stylist (every origin) has no dependency on an attribute named `style`.
+    pub(crate) fn note_style_attribute_dependency_after_reflow(&self, layout: &dyn Layout) {
+        let unselected = style_snap::enabled() &&
+            !self.stylesheets_changed_since_last_reflow() &&
+            !self.shadow_roots_styles_changed.get() &&
+            self.shadow_roots.borrow().is_empty() &&
+            !self
+                .needs_restyle
+                .get()
+                .intersects(RestyleReason::StylesheetsChanged | RestyleReason::ThemeChanged | RestyleReason::ViewportChanged) &&
+            !layout.stylist_might_have_attribute_dependency(&local_name!("style"));
+        self.style_attribute_unselected.set(unselected);
+        style_snap::log();
+    }
+
+    /// Partii style (2): whether a change of the `style` attribute may skip the restyle snapshot
+    /// (the copy of all the element's attributes, which only attribute-selector invalidation
+    /// reads). True only while nothing since the last check could have added a `[style]` reader:
+    /// no stylesheet or shadow-root style change, no shadow root, no theme or viewport change.
+    fn style_attribute_snapshot_skippable(&self) -> bool {
+        self.style_attribute_unselected.get() &&
+            !self.stylesheets_changed_since_last_reflow() &&
+            !self.shadow_roots_styles_changed.get() &&
+            self.shadow_roots.borrow().is_empty() &&
+            !self
+                .needs_restyle
+                .get()
+                .intersects(RestyleReason::StylesheetsChanged | RestyleReason::ThemeChanged | RestyleReason::ViewportChanged)
+    }
+
     pub(crate) fn element_attr_will_change(&self, el: &Element, attr: AttrRef<'_>) {
+        // Partii style (2): a style-attribute-only change needs no snapshot when no selector can
+        // read the attribute; the RESTYLE_STYLE_ATTRIBUTE hint alone restyles the element.
+        if attr.local_name() == &local_name!("style") {
+            if self.style_attribute_snapshot_skippable() {
+                let mut entry = self.ensure_pending_restyle(el);
+                entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+                drop(entry);
+                if el.check_style_on_self_or_eager_pseudos(|style| {
+                    style
+                        .attribute_references
+                        .as_ref()
+                        .is_some_and(|r| r.contains_key(attr.local_name()))
+                }) {
+                    self.ensure_pending_restyle(el)
+                        .hint
+                        .insert(RestyleHint::RESTYLE_SELF);
+                }
+                style_snap::SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            style_snap::KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // FIXME(emilio): Kind of a shame we have to duplicate this.
         //
         // I'm getting rid of the whole hashtable soon anyway, since all it does
@@ -7889,5 +7949,36 @@ fn capture_stats(took: std::time::Duration) {
             TOTAL_US.load(Ordering::Relaxed) / n,
             MAX_US.load(Ordering::Relaxed)
         );
+    }
+}
+
+/// Partii style (2): skipped restyle snapshots for style-attribute changes.
+/// `PARTII_STYLE_SNAP_SKIP=0` turns the skip off; `PARTII_STYLE_SNAP_LOG=1` prints
+/// "[style-snap] skipped=<n> kept=<m>" (cumulative, per process) after a reflow when they changed.
+mod style_snap {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static KEPT: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("PARTII_STYLE_SNAP_SKIP").map_or(true, |v| v != "0"));
+    static LOG: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("PARTII_STYLE_SNAP_LOG").is_ok_and(|v| v != "0"));
+
+    pub(super) fn enabled() -> bool {
+        *ENABLED
+    }
+
+    pub(super) fn log() {
+        if !*LOG {
+            return;
+        }
+        let (s, k) = (SKIPPED.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed));
+        let key = s.wrapping_mul(1_000_003) ^ k;
+        if LOGGED.swap(key, Ordering::Relaxed) != key {
+            eprintln!("[style-snap] skipped={s} kept={k}");
+        }
     }
 }

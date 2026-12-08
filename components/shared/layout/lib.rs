@@ -356,6 +356,11 @@ pub trait Layout {
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
 
+    /// Partii style (2): whether some selector of this layout's stylist (any origin, as of its last
+    /// flush) may read the attribute `name`, in a selector or in an `attr()` of a container query.
+    /// Shadow-root styles are not included: callers must treat shadow roots as "may read".
+    fn stylist_might_have_attribute_dependency(&self, name: &style::LocalName) -> bool;
+
     /// Marks that this layout needs to produce a new display list for rendering updates.
     fn set_needs_new_display_list(&self);
 
