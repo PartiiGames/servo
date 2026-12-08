@@ -306,30 +306,26 @@ fn unsafe_bytes_mut(words: &mut [u64]) -> &mut [u8] {
 
 static TMP: AtomicU64 = AtomicU64::new(0);
 
-/// Writes the file atomically (temp file + rename) on a background thread. The writable folder only; skipped when
+/// Writes the file atomically (temp file + rename), on the calling thread (the encoder's). The writable folder only; skipped when
 /// it is over MAX_DIR_BYTES or can't be created.
-pub(crate) fn write(folders: &[Folder], k: [u8; 32], build_id: Vec<u8>, stencil: Vec<u8>) {
+pub(crate) fn write_blocking(folders: &[Folder], k: &[u8; 32], build_id: &[u8], stencil: Vec<u8>) {
     let Some(dir) = folders.iter().find(|f| f.writable).map(|f| f.path.clone()) else {
         return;
     };
-    let _ = std::thread::Builder::new()
-        .name("StencilCacheWrite".into())
-        .spawn(move || {
-            let file = pack(&k, &build_id, &stencil);
-            drop(stencil);
-            match write_now(&dir, &k, &file) {
-                Ok(true) => note(format_args!(
-                    "write {} ({} bytes)",
-                    file_name(&k),
-                    file.len()
-                )),
-                Ok(false) => note(format_args!(
-                    "write skipped: {} over the size cap",
-                    dir.display()
-                )),
-                Err(e) => note(format_args!("write to {} failed: {e}", dir.display())),
-            }
-        });
+    let file = pack(k, build_id, &stencil);
+    drop(stencil);
+    match write_now(&dir, k, &file) {
+        Ok(true) => note(format_args!(
+            "write {} ({} bytes)",
+            file_name(k),
+            file.len()
+        )),
+        Ok(false) => note(format_args!(
+            "write skipped: {} over the size cap",
+            dir.display()
+        )),
+        Err(e) => note(format_args!("write to {} failed: {e}", dir.display())),
+    }
 }
 
 /// Ok(false): skipped (the folder is over MAX_DIR_BYTES).
