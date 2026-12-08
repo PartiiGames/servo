@@ -862,6 +862,9 @@ struct Peer {
     remote_types: Vec<(SocketAddr, &'static str)>,
     /// The selected pair from str0m's PeerStats: local, remote, current RTT.
     selected: Option<(SocketAddr, SocketAddr, Option<Duration>)>,
+    /// The last accepted packet's (local, remote): the pair in use before the first PeerStats
+    /// (partii-net reads getStats once, as its channel opens).
+    last_pair: Option<(SocketAddr, SocketAddr)>,
     /// Each host address's published mDNS name; None: not published (fail closed).
     host_names: Vec<(IpAddr, Option<crate::mdns::Name>)>,
     stun: Stun,
@@ -934,6 +937,7 @@ impl Peer {
             local_types: vec![],
             remote_types: vec![],
             selected: None,
+            last_pair: None,
             host_names: vec![],
             stun: Stun::default(),
             stop_sockets: Arc::new(AtomicBool::new(false)),
@@ -1583,6 +1587,7 @@ impl Peer {
                 self.n_in += 1;
                 if self.rtc.accepts(&input) {
                     self.n_accepted += 1;
+                    self.last_pair = Some((destination, source));
                     if let Err(e) = self.rtc.handle_input(input) {
                         rtc_dbg!("input from {source}: {e:?}");
                         debug!("webrtc: input: {e:?}");
@@ -2181,7 +2186,11 @@ impl Peer {
     /// transport, candidate-pair and the two candidates of the selected pair: ids, states and types
     /// only. Addresses stay out (the page has the mDNS names it was given, nothing more).
     fn transport_stats(&self, now: f64) -> Vec<RtpStats> {
-        let Some((local, remote, rtt)) = self.selected.filter(|_| self.ice_connected) else {
+        let pair = self
+            .selected
+            .or_else(|| self.last_pair.map(|(l, r)| (l, r, None)))
+            .filter(|_| self.ice_connected);
+        let Some((local, remote, rtt)) = pair else {
             return vec![];
         };
         let ty = |list: &[(SocketAddr, &'static str)], a: SocketAddr, d: &'static str| {
