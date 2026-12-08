@@ -300,6 +300,10 @@ impl Painter {
                     Some(webrender_api::units::DeviceIntSize::new(w.parse().ok()?, h.parse().ok()?))
                 }),
                 max_shared_surface_size,
+                // Partii (gamemem stream, GATE-MEMCUTS cuts 1 and 3): PARTII_WR_TCACHE=key=size,... sets
+                // WebRender's shared texture atlas sizes (texels per side); keys lin, near, glyph, a8,
+                // a8glyph, a16; unset keys keep WebRender's defaults (2048, 512, 2048, 1024, 2048, 512).
+                texture_cache_config: partii_texture_cache_config(std::env::var("PARTII_WR_TCACHE").ok().as_deref()),
                 // Partii (gaps-7): on a software GL, WebRender compiles shader variants on a
                 // background context of its own (webrender renderer/partii_precompile.rs).
                 partii_precompile_context: if software_gl {
@@ -1967,5 +1971,52 @@ fn wr_trace_phase(phase: webrender::partii_trace::Phase) -> servo_base::frame_tr
         Wr::FrameBuild => Phase::WrFrame,
         Wr::TextureUpload => Phase::TextureUpload,
         Wr::ShaderCompile => Phase::ShaderCompile,
+    }
+}
+
+/// PARTII_WR_TCACHE parser (GATE-MEMCUTS): "lin=1024,glyph=1024" -> WebRender's TextureCacheConfig with
+/// those atlas sizes; unknown keys or values outside 256..=8192 (or not a power of two) are ignored.
+fn partii_texture_cache_config(spec: Option<&str>) -> webrender::TextureCacheConfig {
+    let mut c = webrender::TextureCacheConfig::DEFAULT;
+    for kv in spec.unwrap_or("").split(',') {
+        let Some((k, v)) = kv.trim().split_once('=') else { continue };
+        let Ok(v) = v.trim().parse::<i32>() else { continue };
+        if !(256..=8192).contains(&v) || v.count_ones() != 1 {
+            continue;
+        }
+        match k.trim() {
+            "lin" => c.color8_linear_texture_size = v,
+            "near" => c.color8_nearest_texture_size = v,
+            "glyph" => c.color8_glyph_texture_size = v,
+            "a8" => c.alpha8_texture_size = v,
+            "a8glyph" => c.alpha8_glyph_texture_size = v,
+            "a16" => c.alpha16_texture_size = v,
+            _ => {},
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod partii_tcache_tests {
+    use super::partii_texture_cache_config as f;
+
+    #[test]
+    fn unset_is_default() {
+        let d = webrender::TextureCacheConfig::DEFAULT;
+        let c = f(None);
+        assert_eq!(
+            (c.color8_linear_texture_size, c.color8_glyph_texture_size, c.alpha8_glyph_texture_size),
+            (d.color8_linear_texture_size, d.color8_glyph_texture_size, d.alpha8_glyph_texture_size)
+        );
+    }
+
+    #[test]
+    fn keys_set_sizes_and_bad_values_are_ignored() {
+        let c = f(Some("lin=1024, glyph=512,a8glyph=1000,a8=99999,bogus=512,near"));
+        assert_eq!(c.color8_linear_texture_size, 1024);
+        assert_eq!(c.color8_glyph_texture_size, 512);
+        assert_eq!(c.alpha8_glyph_texture_size, 2048);
+        assert_eq!(c.alpha8_texture_size, 1024);
     }
 }
