@@ -57,6 +57,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use profile_traits::time::ProfilerCategory;
+use script_bindings::event_loop_dispatch;
 use script_bindings::reflector::DomObject;
 use script_bindings::script_runtime::{mark_runtime_dead, runtime_is_alive, temp_cx};
 use script_bindings::settings_stack::run_a_script;
@@ -553,10 +554,16 @@ struct RuntimeCallbackData {
 /// `OffThreadPromiseRuntimeState::shutdown`, the constellation joining it, Servo's shutdown at the 20 s watchdog).
 /// `Runtime::drop` now closes this (later dispatches are refused, so SpiderMonkey marks them failed itself) and runs
 /// every task still here with `ShuttingDown`; `Runnable::run` only runs a task it can still claim from the set.
+///
+/// Partii (waitasync, 2026-12-08): `delayed` holds the tasks of the delayed dispatch (an `Atomics.waitAsync`
+/// timeout) still waiting on the timer thread. When one is due it moves to `ptrs` and goes to the event loop;
+/// `Runtime::drop` gives those still waiting back to SpiderMonkey (`release_failed`). Whoever removes a pointer
+/// from a set owns the task.
 #[derive(Default)]
 struct PendingDispatchables {
     closed: bool,
     ptrs: HashSet<usize>,
+    delayed: HashSet<usize>,
 }
 type PendingDispatch = std::sync::Arc<std::sync::Mutex<PendingDispatchables>>;
 
@@ -697,34 +704,71 @@ impl Runtime {
                 }
                 p.ptrs.insert(dispatchable as usize);
             }
-            let runnable = Runnable(dispatchable, pending.clone());
-            let task = task!(dispatch_to_event_loop_message: move |cx| {
-                runnable.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
-            });
-
-            let sent = script_event_loop_sender
-                .send(CommonScriptMsg::Task(
-                    ScriptThreadEventCategory::NetworkEvent,
-                    Box::new(task),
-                    None, /* pipeline_id */
-                    TaskSourceName::Networking,
-                ))
-                .is_ok();
-            if !sent {
-                pending.lock().unwrap().ptrs.remove(&(dispatchable as usize));
+            if send_dispatchable(script_event_loop_sender, &pending, dispatchable) {
+                return true;
             }
-            sent
+            pending.lock().unwrap().ptrs.remove(&(dispatchable as usize));
+            false
+        }
+
+        /// Partii (waitasync): an `Atomics.waitAsync` timeout. Held on the delayed-dispatch timer thread until it
+        /// is due, then sent like any other task (it stays in `ptrs` if that send fails, for Runtime::drop).
+        unsafe extern "C" fn delayed_dispatch_to_event_loop(
+            data: *mut c_void,
+            dispatchable: *mut DispatchablePointer,
+            delay_ms: u32,
+        ) -> bool {
+            let runtime_callback_data: &RuntimeCallbackData =
+                unsafe { &*(data as *mut RuntimeCallbackData) };
+            let Some(sender) = runtime_callback_data.script_event_loop_sender.clone() else {
+                return false;
+            };
+            let pending = runtime_callback_data.pending_dispatch.clone();
+            {
+                let mut p = pending.lock().unwrap();
+                if p.closed {
+                    return false;
+                }
+                p.delayed.insert(dispatchable as usize);
+            }
+            let ptr = dispatchable as usize;
+            event_loop_dispatch::schedule(
+                std::time::Duration::from_millis(delay_ms as u64),
+                Box::new(move || {
+                    {
+                        let mut p = pending.lock().unwrap();
+                        if !p.delayed.remove(&ptr) {
+                            return; // Runtime::drop gave it back to SpiderMonkey
+                        }
+                        p.ptrs.insert(ptr);
+                    }
+                    let _ = send_dispatchable(&sender, &pending, ptr as *mut DispatchablePointer);
+                }),
+            );
+            true
         }
 
         if have_event_loop_sender {
-            unsafe {
-                SetUpEventLoopDispatch(
-                    cx,
-                    Some(dispatch_to_event_loop),
-                    None,
-                    None,
-                    runtime_callback_data as *mut c_void,
-                );
+            if event_loop_dispatch::available() {
+                // Partii (waitasync): with the delayed dispatch Atomics.waitAsync timeouts need.
+                unsafe {
+                    event_loop_dispatch::set_up(
+                        cx.raw_cx(),
+                        dispatch_to_event_loop,
+                        delayed_dispatch_to_event_loop,
+                        runtime_callback_data as *mut c_void,
+                    );
+                }
+            } else {
+                unsafe {
+                    SetUpEventLoopDispatch(
+                        cx,
+                        Some(dispatch_to_event_loop),
+                        None,
+                        None,
+                        runtime_callback_data as *mut c_void,
+                    );
+                }
             }
         }
 
@@ -928,11 +972,16 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // Every off-thread promise task we accepted and never ran: run it now with ShuttingDown, before the
         // context is destroyed (see PendingDispatchables); refuse any later dispatch.
-        let unrun: Vec<usize> = {
+        let (unrun, waiting): (Vec<usize>, Vec<usize>) = {
             let mut p = self.runtime_callback_data.pending_dispatch.lock().unwrap();
             p.closed = true;
-            p.ptrs.drain().collect()
+            (p.ptrs.drain().collect(), p.delayed.drain().collect())
         };
+        // Partii (waitasync): timeouts not yet due go back to SpiderMonkey (each clears itself; its waitAsync
+        // promise task is then cancelled at shutdown).
+        for ptr in waiting {
+            unsafe { event_loop_dispatch::release_failed(ptr as *mut DispatchablePointer) };
+        }
         for ptr in unrun {
             unsafe {
                 DispatchableRun(
@@ -1706,6 +1755,26 @@ unsafe extern "C" fn invoke_script_environment_preparer(
 ///   `Runtime::drop` closes the set, new dispatches are refused (SpiderMonkey marks them failed), so a stale
 ///   `Runnable` can never claim a reused address.
 /// - Each runtime has its own set, and a task is only sent to the event loop of the runtime that accepted it.
+/// Sends one accepted task (already in `pending.ptrs`) to the event loop as a [`Runnable`].
+fn send_dispatchable(
+    sender: &ScriptEventLoopSender,
+    pending: &PendingDispatch,
+    dispatchable: *mut DispatchablePointer,
+) -> bool {
+    let runnable = Runnable(dispatchable, pending.clone());
+    let task = task!(dispatch_to_event_loop_message: move |cx| {
+        runnable.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
+    });
+    sender
+        .send(CommonScriptMsg::Task(
+            ScriptThreadEventCategory::NetworkEvent,
+            Box::new(task),
+            None, /* pipeline_id */
+            TaskSourceName::Networking,
+        ))
+        .is_ok()
+}
+
 pub(crate) struct Runnable(*mut DispatchablePointer, PendingDispatch);
 
 #[expect(unsafe_code)]

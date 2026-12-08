@@ -25,6 +25,7 @@ pub mod conversions;
 pub mod dom;
 pub mod domstring;
 pub mod error;
+pub mod event_loop_dispatch;
 mod finalize;
 mod guard;
 mod import;
