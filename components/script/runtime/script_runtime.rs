@@ -1341,10 +1341,25 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
     trace!("done custom root handler");
 }
 
+/// Partii build id: "partii;xdr=<format>;mozjs=<archive sha256|none>;rt=<runtime commit|none>",
+/// set by build.rs from the build's environment. SpiderMonkey writes it into every XDR stencil
+/// and wasm cache entry and refuses to decode one made by another build, so a cache can never
+/// outlive the engine or runtime that wrote it. It replaces the constant "Servo".
+pub(crate) const PARTII_BUILD_ID: &str = env!("PARTII_BUILD_ID");
+
+/// True only when the build id names both the SpiderMonkey archive and the runtime commit.
+/// Stencil and self-hosted caches must stay off otherwise (a build that can't name its engine
+/// can't tell its own caches from another build's).
+#[allow(dead_code)] // used by the stencil cache (runtime half of the export cache work)
+pub(crate) fn partii_build_id_is_pinned() -> bool {
+    !PARTII_BUILD_ID.contains("=none")
+}
+
 #[expect(unsafe_code)]
 unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
-    let servo_id = b"Servo\0";
-    unsafe { SetBuildId(build_id, servo_id[0] as *const c_char, servo_id.len()) }
+    // The old code passed `b"Servo\0"[0] as *const c_char`, i.e. the byte 0x53 as a pointer.
+    let id = PARTII_BUILD_ID.as_bytes();
+    unsafe { SetBuildId(build_id, id.as_ptr() as *const c_char, id.len()) }
 }
 
 #[expect(unsafe_code)]

@@ -5,7 +5,38 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// Bump when the stencil encoder's options or the cache layout change (export cache, 2026-12-08).
+const PARTII_XDR_FORMAT: u32 = 1;
+
+/// The Partii build id (see `PARTII_BUILD_ID` in runtime/script_runtime.rs). The SpiderMonkey
+/// archive's sha256 comes from `PARTII_MOZJS_SHA256`, or else from a `MOZJS_ARCHIVE` file named
+/// `...<sha256>.tar.gz` (how tools/gc/pre-pin.sh, pre-local.sh and mozjs-fetch.sh name them);
+/// the runtime commit from `PARTII_RUNTIME_COMMIT`. Unknown parts are "none".
+fn partii_build_id() -> String {
+    for v in ["PARTII_MOZJS_SHA256", "MOZJS_ARCHIVE", "PARTII_RUNTIME_COMMIT"] {
+        println!("cargo::rerun-if-env-changed={v}");
+    }
+    let is_hex =
+        |s: &str, n: usize| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mozjs = env::var("PARTII_MOZJS_SHA256")
+        .ok()
+        .filter(|s| is_hex(s, 64))
+        .or_else(|| {
+            let archive = env::var("MOZJS_ARCHIVE").ok()?;
+            let name = Path::new(&archive).file_name()?.to_str()?.strip_suffix(".tar.gz")?;
+            let tail = name.rsplit('-').next()?;
+            is_hex(tail, 64).then(|| tail.to_owned())
+        })
+        .unwrap_or_else(|| "none".to_owned());
+    let rt = env::var("PARTII_RUNTIME_COMMIT")
+        .ok()
+        .filter(|s| is_hex(s, 40))
+        .unwrap_or_else(|| "none".to_owned());
+    format!("partii;xdr={PARTII_XDR_FORMAT};mozjs={mozjs};rt={rt}")
+}
+
 fn main() {
+    println!("cargo::rustc-env=PARTII_BUILD_ID={}", partii_build_id());
     // copy include! files from script_bindings's OUT_DIR, to script's OUT_DIR
     // this is done to bypass limitation of Rust Analyzer: https://github.com/rust-lang/rust-analyzer/issues/17040
     let script_bindings_out_dir =
