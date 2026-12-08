@@ -172,6 +172,7 @@ fn find_python() -> Command {
 /// stage-1 behaviour instead of failing. The runtime still compares `sizeof(JSTracer)` as a last check.
 fn build_incremental_gc_shim() {
     println!("cargo::rerun-if-changed=incremental_gc_shim.cpp");
+    println!("cargo::rerun-if-changed=stencil_shim.cpp");
     println!("cargo::rustc-check-cfg=cfg(partii_gc_shim)");
     if env::var("CARGO_CFG_WINDOWS").is_ok() {
         return;
@@ -231,7 +232,9 @@ fn build_incremental_gc_shim() {
         .flag(build_dir.join("js/src/js-confdefs.h").display().to_string())
         .include(build_dir.join("dist/include"))
         .define("STATIC_JS_API", None)
-        .file("incremental_gc_shim.cpp");
+        .file("incremental_gc_shim.cpp")
+        // Partii (startup cut 2): stencil encode / decode for the on-disk module stencil cache.
+        .file("stencil_shim.cpp");
     if debug {
         cc.define("JS_GC_ZEAL", None)
             .define("DEBUG", None)
