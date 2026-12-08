@@ -843,7 +843,12 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         candidate: &RTCIceCandidateInit,
     ) -> RootedPromise {
         let p = Promise::new_in_realm(current_realm);
-        if candidate.sdpMid.is_none() && candidate.sdpMLineIndex.is_none() {
+        // Step 4: only a non-empty candidate needs sdpMid or sdpMLineIndex. addIceCandidate(null) or
+        // {candidate: ""} is end-of-candidates and resolves (the backend ignores an empty line).
+        if !candidate.candidate.is_empty() &&
+            candidate.sdpMid.is_none() &&
+            candidate.sdpMLineIndex.is_none()
+        {
             p.reject_error(
                 current_realm,
                 Error::Type(c"one of sdpMid and sdpMLineIndex must be set".to_owned()),
@@ -851,18 +856,10 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             return p;
         }
 
-        // XXXManishearth add support for sdpMid
-        if candidate.sdpMLineIndex.is_none() {
-            p.reject_error(
-                current_realm,
-                Error::Type(c"servo only supports sdpMLineIndex right now".to_owned()),
-            );
-            return p;
-        }
-
-        // On the operations chain (after a description set just before it).
+        // On the operations chain (after a description set just before it). The backend bundles every
+        // m-line on one transport, so an sdpMid without an index needs no lookup.
         let c = IceCandidate {
-            sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
+            sdp_mline_index: candidate.sdpMLineIndex.unwrap_or(0) as u32,
             candidate: candidate.candidate.to_string(),
         };
         self.chain(Box::new(move |this| {
