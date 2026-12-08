@@ -252,6 +252,10 @@ mod tests {
             "built without the stencil shim (MOZJS_ARCHIVE)"
         );
         let engine = js::rust::JSEngine::init().unwrap();
+        // As the script runtime sets it: XDR encoding reads the build id through this op, unchecked.
+        unsafe {
+            js::jsapi::SetProcessBuildIdOp(Some(crate::runtime::script_runtime::servo_build_id))
+        };
         let fc = unsafe { t::encoder_context_new(8 << 20) };
         assert!(!fc.is_null());
         let src: String = (0..20000)
