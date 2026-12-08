@@ -82,7 +82,14 @@ pub(crate) fn encode_pending(cx: &mut js::context::JSContext) {
         Some(q.remove(0))
     });
     let Some(p) = next else { return };
+    // This turn's cost on the script thread (worst-frame budget): logged with PARTII_STENCIL_DEBUG=1.
+    let t0 = std::time::Instant::now();
     let bytes = unsafe { script_bindings::stencil_transcode::encode(cx.raw_cx(), p.stencil) };
+    super::stencil_disk::note(format_args!(
+        "encode {} us ({} bytes)",
+        t0.elapsed().as_micros(),
+        bytes.as_ref().map_or(0, |b| b.len())
+    ));
     match bytes {
         // pack (its sha256 over the stencil) runs on the writer thread, not here.
         Some(bytes) => super::stencil_disk::write(&p.folders, p.key, p.build_id.clone(), bytes),
