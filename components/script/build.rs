@@ -11,9 +11,17 @@ const PARTII_XDR_FORMAT: u32 = 1;
 /// The Partii build id (see `PARTII_BUILD_ID` in runtime/script_runtime.rs). The SpiderMonkey
 /// archive's sha256 comes from `PARTII_MOZJS_SHA256`, or else from a `MOZJS_ARCHIVE` file named
 /// `...<sha256>.tar.gz` (how tools/gc/pre-pin.sh, pre-local.sh and mozjs-fetch.sh name them);
-/// the runtime commit from `PARTII_RUNTIME_COMMIT`. Unknown parts are "none".
+/// the runtime commit from `PARTII_RUNTIME_COMMIT`. Unknown parts are "none". A build with fork
+/// patches applied on top of the pinned fork (export-job.sh, job-input/fork-patches) sets
+/// `PARTII_FORK_PATCHES` to the sha256 of the sorted patch files, adding ";patches=<sha256>"
+/// ("none" if it isn't a sha256); without that variable the id has no patches part.
 fn partii_build_id() -> String {
-    for v in ["PARTII_MOZJS_SHA256", "MOZJS_ARCHIVE", "PARTII_RUNTIME_COMMIT"] {
+    for v in [
+        "PARTII_MOZJS_SHA256",
+        "MOZJS_ARCHIVE",
+        "PARTII_RUNTIME_COMMIT",
+        "PARTII_FORK_PATCHES",
+    ] {
         println!("cargo::rerun-if-env-changed={v}");
     }
     let is_hex =
@@ -32,7 +40,12 @@ fn partii_build_id() -> String {
         .ok()
         .filter(|s| is_hex(s, 40))
         .unwrap_or_else(|| "none".to_owned());
-    format!("partii;xdr={PARTII_XDR_FORMAT};mozjs={mozjs};rt={rt}")
+    let patches = match env::var("PARTII_FORK_PATCHES") {
+        Ok(p) if is_hex(&p, 64) => format!(";patches={p}"),
+        Ok(_) => ";patches=none".to_owned(),
+        Err(_) => String::new(),
+    };
+    format!("partii;xdr={PARTII_XDR_FORMAT};mozjs={mozjs};rt={rt}{patches}")
 }
 
 fn main() {
