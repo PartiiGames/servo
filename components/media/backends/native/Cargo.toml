@@ -41,6 +41,10 @@ libc = { workspace = true }
 # aws-lc-rs crypto (DTLS through dimpl), and libopus (the same bundled build as opus above).
 str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"], optional = true }
 opusic-sys = { version = "0.7.7", optional = true }
+# mDNS names for host candidates (mdns.rs): random names (uuid v4, the workspace's) and the shared
+# 5353 socket (socket2: SO_REUSEADDR/SO_REUSEPORT before bind; already in the lock through tokio).
+uuid = { workspace = true, optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 # Microphone echo cancellation, noise suppression and gain control (aec.rs): the pure-Rust port of WebRTC's audio
 # processing (BSD-3-Clause).
 sonora = "0.3.0"
@@ -74,7 +78,7 @@ vpx = ["video", "dep:partii-libvpx-sys"]
 # AV1 through rav1d (pure Rust).
 av1 = ["video", "dep:rav1d"]
 # RTCPeerConnection: str0m + Opus (webrtc.rs).
-webrtc = ["dep:str0m", "dep:opusic-sys"]
+webrtc = ["dep:str0m", "dep:opusic-sys", "dep:uuid", "dep:socket2"]
 
 [lints]
 workspace = true

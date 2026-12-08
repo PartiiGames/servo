@@ -11,8 +11,18 @@
 //!
 //! Audio is Opus mono 48 kHz, 20 ms frames, through libopus: senders read their track from the
 //! live registry (live.rs), receivers push decoded PCM into the transceiver's receiver source.
-//! No trickle ICE: the local host candidates are in every description (jam voice sends no
-//! candidates separately). Video transceivers are refused for now.
+//! Local candidates are in every description; a server-reflexive one found later (STUN) is also
+//! trickled (onicecandidate). Remote candidates come in the description or trickled
+//! (addIceCandidate). Video transceivers are refused for now.
+//!
+//! No raw local IP ever reaches script (webrtc-mdns, 2026-12-08; Partii has kids on the platform):
+//! a host candidate goes out as a random `<uuid>.local` name (mdns.rs), as Chrome does, and the
+//! name is answered over mDNS so a peer on the same LAN still connects directly. Without mDNS
+//! (no responder, PARTII_WEBRTC_MDNS=0) no host candidate is published at all (fail closed): the
+//! host socket still sends ICE checks (the peer learns it as peer-reflexive), and a server-reflexive
+//! candidate is published when a STUN (or TURN) server is configured; it is never a private
+//! address. getStats has no candidate entries. `scrub_sdp` is the one gate every local
+//! description and trickled candidate passes. Remote `.local` candidates are resolved over mDNS.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -188,6 +198,12 @@ enum Msg {
     ReplaceTrack(TransceiverId, Option<MediaStreamId>, ResultCallback<()>),
     Stats(Box<dyn FnOnce(Vec<RtpStats>) + Send>),
     AddStream(MediaStreamId),
+    /// A remote candidate (`candidate:…`, trickled or resolved from a `.local` name).
+    AddCandidate(String),
+    /// The configured ICE server's URL (the first one; RTCConfiguration.iceServers).
+    Stun(String),
+    /// That server's address, resolved off the peer thread.
+    StunServer(SocketAddr),
     Quit,
 }
 
@@ -218,10 +234,9 @@ impl Str0mController {
 
 impl WebRtcControllerBackend for Str0mController {
     fn configure(&mut self, stun_server: &str, _policy: BundlePolicy) -> WebRtcResult {
-        // Host candidates only: jam voice talks to an ICE-lite SFU, which needs no reflexive
-        // candidates from us. Every policy is max-bundle here.
-        debug!("webrtc: STUN server {stun_server} noted (host candidates only)");
-        Ok(())
+        // A server-reflexive candidate from it (the only published one when mDNS is unavailable).
+        // Every policy is max-bundle here.
+        self.send(Msg::Stun(stun_server.to_owned()))
     }
     fn set_remote_description(
         &mut self,
@@ -238,12 +253,8 @@ impl WebRtcControllerBackend for Str0mController {
         self.set_description(DescriptionType::Local, desc, Box::new(move |_| cb()))
     }
     fn add_ice_candidate(&mut self, candidate: IceCandidate) -> WebRtcResult {
-        // Candidates in the remote description are used; trickled ones are not (yet).
-        debug!(
-            "webrtc: ignoring trickled candidate {}",
-            candidate.candidate
-        );
-        Ok(())
+        // Trickled remote candidates (Chrome's and Safari's host ones are `.local` names).
+        self.send(Msg::AddCandidate(candidate.candidate))
     }
     fn create_offer(
         &mut self,
@@ -600,11 +611,123 @@ fn bind_udp(ip: IpAddr) -> Option<UdpSocket> {
     }
 }
 
+/// Server-reflexive gathering (one STUN binding request per IPv4 host socket).
+#[derive(Default)]
+struct Stun {
+    /// Outstanding transactions: id and the host socket (base) it went from.
+    txs: Vec<([u8; 12], SocketAddr)>,
+    server: Option<SocketAddr>,
+    sent_at: Option<Instant>,
+    retried: bool,
+    /// A server was configured and gathering isn't over yet.
+    active: bool,
+    /// setLocalDescription happened while gathering: "complete" goes out when it's over.
+    complete_pending: bool,
+}
+
+/// How long server-reflexive gathering may hold "complete" back.
+const STUN_WAIT: Duration = Duration::from_millis(1500);
+
+const STUN_MAGIC: u32 = 0x2112_A442;
+
+/// XOR-MAPPED-ADDRESS (or MAPPED-ADDRESS) of a STUN binding success response.
+fn stun_mapped_address(m: &[u8]) -> Option<SocketAddr> {
+    let len = u16::from_be_bytes([*m.get(2)?, *m.get(3)?]) as usize;
+    let body = m.get(20..20 + len)?;
+    let mut p = 0;
+    let mut plain = None;
+    while p + 4 <= body.len() {
+        let t = u16::from_be_bytes([body[p], body[p + 1]]);
+        let l = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+        let v = body.get(p + 4..p + 4 + l)?;
+        if (t == 0x0020 || t == 0x0001) && l >= 8 && v[1] == 0x01 {
+            let mut port = u16::from_be_bytes([v[2], v[3]]);
+            let mut ip = [v[4], v[5], v[6], v[7]];
+            if t == 0x0020 {
+                port ^= (STUN_MAGIC >> 16) as u16;
+                for (b, k) in ip.iter_mut().zip(STUN_MAGIC.to_be_bytes()) {
+                    *b ^= k;
+                }
+                return Some(SocketAddr::from((ip, port)));
+            }
+            plain = Some(SocketAddr::from((ip, port)));
+        }
+        p += 4 + l.div_ceil(4) * 4;
+    }
+    plain
+}
+
+/// A remote description without its `.local` candidate lines (str0m can't parse a name), and
+/// those lines (resolved and added after the description).
+fn split_mdns_candidates(sdp: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(sdp.len());
+    let mut named = vec![];
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some(c) = body.strip_prefix("a=") &&
+            c.starts_with("candidate:") &&
+            c.split_ascii_whitespace().nth(4).is_some_and(crate::mdns::is_mdns_name)
+        {
+            named.push(c.to_owned());
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, named)
+}
+
+/// [`Peer::scrub_sdp`] with the host addresses and their names given (tests call it directly).
+fn scrub_sdp_with(sdp: &str, hosts: &[(IpAddr, Option<&str>)]) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let end = &line[body.len()..];
+        let Some(c) = body.strip_prefix("a=").filter(|c| c.starts_with("candidate:")) else {
+            out.push_str(line);
+            continue;
+        };
+        let mut t: Vec<String> = c.split_ascii_whitespace().map(str::to_owned).collect();
+        if t.len() < 8 {
+            continue;
+        }
+        let addr = t[4].parse::<IpAddr>().ok();
+        let kind = t[7].to_ascii_lowercase();
+        if kind == "host" {
+            // Our host address: its name, or nothing. Any other raw host address: nothing.
+            match addr.and_then(|a| hosts.iter().find(|(ip, _)| *ip == a)) {
+                Some((_, Some(name))) => t[4] = (*name).to_owned(),
+                _ => continue,
+            }
+        } else {
+            if addr.is_some_and(|a| hosts.iter().any(|(ip, _)| *ip == a)) {
+                continue;
+            }
+            // The related address (the host one, for srflx) is never shown.
+            if let Some(i) = t.iter().position(|x| x == "raddr") &&
+                i + 3 < t.len() &&
+                t[i + 2] == "rport"
+            {
+                t[i + 1] = "0.0.0.0".to_owned();
+                t[i + 3] = "0".to_owned();
+            }
+        }
+        out.push_str("a=");
+        out.push_str(&t.join(" "));
+        out.push_str(end);
+    }
+    out
+}
+
 struct Peer {
     rtc: Rtc,
     signaller: Box<dyn WebRtcSignaller>,
     controller: WebRtcController,
+    /// This peer's own channel (results of work done off its thread come back here).
+    tx: Sender<Msg>,
     sockets: Vec<(SocketAddr, UdpSocket)>,
+    /// Each host address's published mDNS name; None: not published (fail closed).
+    host_names: Vec<(IpAddr, Option<crate::mdns::Name>)>,
+    stun: Stun,
     stop_sockets: Arc<AtomicBool>,
     trs: Vec<Tr>,
     pending: Option<(SdpPendingOffer, Vec<(TransceiverId, Mid)>)>,
@@ -654,7 +777,10 @@ impl Peer {
             rtc,
             signaller,
             controller,
+            tx: tx.clone(),
             sockets: vec![],
+            host_names: vec![],
+            stun: Stun::default(),
             stop_sockets: Arc::new(AtomicBool::new(false)),
             trs: vec![],
             pending: None,
@@ -690,7 +816,14 @@ impl Peer {
                 continue;
             };
             let added = peer.rtc.add_local_candidate(c).is_some();
-            rtc_dbg!("local candidate {addr} (added: {added})");
+            let name = crate::mdns::register(addr.ip());
+            rtc_dbg!(
+                "local candidate {addr} (added: {added}) published as {}",
+                name.as_ref().map_or("nothing (no mDNS)", |n| n.as_str())
+            );
+            if !peer.host_names.iter().any(|(ip, _)| *ip == addr.ip()) {
+                peer.host_names.push((addr.ip(), name));
+            }
             peer.drain();
             let _ = reader.set_read_timeout(Some(Duration::from_millis(250)));
             let tx = tx.clone();
@@ -919,6 +1052,7 @@ impl Peer {
     /// Disconnected for 15 s, or str0m gave up: failed. Receivers with no packets for 1 s mute.
     fn check_liveness(&mut self) {
         let now = Instant::now();
+        self.stun_tick(now);
         if self.pc_state != PeerConnectionState::Failed
             && (self
                 .disconnected_at
@@ -1067,6 +1201,9 @@ impl Peer {
                 destination,
                 at,
             } => {
+                if self.stun_response(&data, source, destination) {
+                    return;
+                }
                 let Ok(contents) = data.as_slice().try_into() else {
                     return;
                 };
@@ -1172,9 +1309,218 @@ impl Peer {
                 self.trs.push(t);
                 self.signaller.on_negotiation_needed(&self.controller);
             },
+            Msg::AddCandidate(line) => self.add_remote_candidate(&line),
+            Msg::Stun(url) => self.start_stun(&url),
+            Msg::StunServer(addr) => {
+                self.stun.server = Some(addr);
+                self.send_stun();
+            },
             Msg::Quit => self.closed = true,
         }
         self.drain();
+    }
+
+    /// What script (and through it the signalling) may see of a local description or candidate:
+    /// each host candidate's address replaced by its mDNS name, or the line dropped when it has
+    /// none (fail closed); a reflexive or relayed candidate's related address as 0.0.0.0 0. Any
+    /// other candidate line that names one of our host addresses is dropped too.
+    fn scrub_sdp(&self, sdp: &str) -> String {
+        scrub_sdp_with(sdp, &self.host_names.iter().map(|(ip, n)| (*ip, n.as_ref().map(|n| n.as_str()))).collect::<Vec<_>>())
+    }
+
+    /// A remote candidate, trickled or from a description: a `.local` name is resolved over
+    /// mDNS off this thread (it comes back as an address); an address goes to ICE.
+    fn add_remote_candidate(&mut self, line: &str) {
+        let line = line.trim();
+        let body = line.strip_prefix("a=").unwrap_or(line);
+        if body.is_empty() || !body.starts_with("candidate:") && body.split_ascii_whitespace().count() < 8 {
+            // An end-of-candidates marker (empty) or not a candidate.
+            return;
+        }
+        let toks: Vec<&str> = body.split_ascii_whitespace().collect();
+        if let Some(host) = toks.get(4) &&
+            crate::mdns::is_mdns_name(host)
+        {
+            let (host, body, tx) = ((*host).to_owned(), body.to_owned(), self.tx.clone());
+            let _ = thread::Builder::new()
+                .name("PartiiMdnsQuery".to_owned())
+                .spawn(move || match crate::mdns::resolve(&host, Duration::from_secs(5)) {
+                    Some(ip) => {
+                        let mut t: Vec<String> = body.split_ascii_whitespace().map(str::to_owned).collect();
+                        t[4] = ip.to_string();
+                        let _ = tx.send(Msg::AddCandidate(t.join(" ")));
+                    },
+                    None => debug!("webrtc: remote candidate name {host} not resolved"),
+                });
+            return;
+        }
+        let Some(n) = crate::sdp_norm::normalize_candidate_line(body) else {
+            debug!("webrtc: remote candidate not understood: {body}");
+            return;
+        };
+        match Candidate::from_sdp_string(&n) {
+            Ok(c) => {
+                rtc_dbg!("remote candidate {}", c.addr());
+                self.rtc.add_remote_candidate(c);
+            },
+            Err(e) => debug!("webrtc: remote candidate {n}: {e:?}"),
+        }
+    }
+
+    /// The first ICE server's host and port (`stun:`, `turn:`; UDP), resolved off this thread.
+    fn start_stun(&mut self, url: &str) {
+        let u = url.trim();
+        let Some(rest) = u
+            .strip_prefix("stun:")
+            .or_else(|| u.strip_prefix("turn:"))
+            .map(|r| r.trim_start_matches("//"))
+        else {
+            debug!("webrtc: ICE server {u} not used for STUN");
+            return;
+        };
+        let rest = rest.split('?').next().unwrap_or(rest);
+        let hostport = if rest.starts_with('[') || rest.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+            rest.to_owned()
+        } else {
+            format!("{rest}:3478")
+        };
+        if !self.sockets.iter().any(|(a, _)| a.is_ipv4()) {
+            return;
+        }
+        self.stun.active = true;
+        self.stun.sent_at = Some(Instant::now());
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("PartiiStunDns".to_owned())
+            .spawn(move || {
+                use std::net::ToSocketAddrs;
+                match hostport.to_socket_addrs() {
+                    Ok(mut it) => {
+                        if let Some(a) = it.find(|a| a.is_ipv4()) {
+                            let _ = tx.send(Msg::StunServer(a));
+                        }
+                    },
+                    Err(e) => debug!("webrtc: STUN server {hostport}: {e}"),
+                }
+            });
+    }
+
+    /// A binding request to the STUN server from each IPv4 host socket (not loopback).
+    fn send_stun(&mut self) {
+        let Some(server) = self.stun.server else {
+            return;
+        };
+        self.stun.txs.clear();
+        self.stun.sent_at = Some(Instant::now());
+        for (addr, sock) in &self.sockets {
+            if !addr.is_ipv4() || addr.ip().is_loopback() {
+                continue;
+            }
+            let id: [u8; 12] = uuid::Uuid::new_v4().as_bytes()[..12].try_into().unwrap();
+            let mut m = Vec::with_capacity(20);
+            m.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+            m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+            m.extend_from_slice(&id);
+            if sock.send_to(&m, server).is_ok() {
+                self.stun.txs.push((id, *addr));
+            }
+        }
+    }
+
+    /// A STUN binding response to one of our requests: a server-reflexive candidate (never a
+    /// private or host address). True when the packet was ours (str0m doesn't see it).
+    fn stun_response(&mut self, data: &[u8], _source: SocketAddr, destination: SocketAddr) -> bool {
+        if self.stun.txs.is_empty() || data.len() < 20 || data[0..2] != [0x01, 0x01] {
+            return false;
+        }
+        let Some(i) = self.stun.txs.iter().position(|(id, base)| data[8..20] == id[..] && *base == destination) else {
+            return false;
+        };
+        let (_, base) = self.stun.txs.remove(i);
+        if let Some(mapped) = stun_mapped_address(data) {
+            let private = match mapped.ip() {
+                IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64,
+                IpAddr::V6(_) => true,
+            };
+            let is_host = self.host_names.iter().any(|(ip, _)| *ip == mapped.ip());
+            if private || is_host {
+                rtc_dbg!("srflx {mapped} not published (private or a host address)");
+            } else if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp") {
+                let line = c.to_sdp_string();
+                if self.rtc.add_local_candidate(c).is_some() {
+                    rtc_dbg!("srflx candidate {mapped} (base {base})");
+                    // A description already went out: trickle it.
+                    if self.last_local.is_some() {
+                        let scrubbed = self.scrub_sdp(&format!("a={line}\r\n"));
+                        if let Some(l) = scrubbed.lines().next().and_then(|l| l.strip_prefix("a=")) {
+                            self.signaller.on_ice_candidate(
+                                &self.controller,
+                                IceCandidate {
+                                    sdp_mline_index: 0,
+                                    candidate: l.to_owned(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if self.stun.txs.is_empty() {
+            self.stun_done();
+        }
+        true
+    }
+
+    fn stun_tick(&mut self, now: Instant) {
+        if !self.stun.active {
+            return;
+        }
+        let Some(t) = self.stun.sent_at else {
+            return;
+        };
+        if now - t >= STUN_WAIT {
+            self.stun.txs.clear();
+            self.stun_done();
+        } else if !self.stun.retried && self.stun.server.is_some() && now - t >= Duration::from_millis(500) {
+            // One retransmission (UDP), with the same deadline.
+            self.stun.retried = true;
+            let ids = std::mem::take(&mut self.stun.txs);
+            let server = self.stun.server.unwrap();
+            for (id, base) in ids {
+                if let Some((_, sock)) = self.sockets.iter().find(|(a, _)| *a == base) {
+                    let mut m = Vec::with_capacity(20);
+                    m.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+                    m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+                    m.extend_from_slice(&id);
+                    let _ = sock.send_to(&m, server);
+                }
+                self.stun.txs.push((id, base));
+            }
+            self.stun.sent_at = Some(t);
+        }
+    }
+
+    fn stun_done(&mut self) {
+        if !self.stun.active {
+            return;
+        }
+        self.stun.active = false;
+        if std::mem::take(&mut self.stun.complete_pending) && !self.closed {
+            self.signaller
+                .update_gathering_state(GatheringState::Complete);
+        }
+    }
+
+    /// Gathering is over at setLocalDescription, unless a STUN request is still out.
+    fn gathering_complete(&mut self) {
+        if self.stun.active {
+            self.stun.complete_pending = true;
+            self.signaller
+                .update_gathering_state(GatheringState::Gathering);
+        } else {
+            self.signaller
+                .update_gathering_state(GatheringState::Complete);
+        }
     }
 
     fn create_offer(&mut self) -> Result<SessionDescription, String> {
@@ -1221,7 +1567,7 @@ impl Peer {
                 self.pending = Some((pending, added));
                 Ok(SessionDescription {
                     type_: SdpType::Offer,
-                    sdp: offer.to_sdp_string(),
+                    sdp: self.scrub_sdp(&offer.to_sdp_string()),
                 })
             },
             None => self
@@ -1252,8 +1598,7 @@ impl Peer {
                 }
                 self.last_local = Some(desc);
                 self.set_signaling(SignalingState::HaveLocalOffer);
-                self.signaller
-                    .update_gathering_state(GatheringState::Complete);
+                self.gathering_complete();
                 self.report(&[]);
                 Ok(())
             },
@@ -1265,8 +1610,7 @@ impl Peer {
                 self.answer = None;
                 let fire = self.refresh_directions();
                 self.set_signaling(SignalingState::Stable);
-                self.signaller
-                    .update_gathering_state(GatheringState::Complete);
+                self.gathering_complete();
                 self.report(&fire);
                 Ok(())
             },
@@ -1276,15 +1620,19 @@ impl Peer {
                     return Err("InvalidStateError: no local offer".into());
                 };
                 // Candidate lines in the shape str0m parses (sdp_norm.rs: Calls' were dropped silently).
-                let sdp = crate::sdp_norm::normalize_sdp(&desc.sdp);
+                let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let answer = SdpAnswer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
-                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(answer), "answer");
+                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(answer) + named.len(), "answer");
                 let r = self.rtc.sdp_api().accept_answer(pending, answer);
                 if let Err(e) = r {
                     rtc_dbg!("accept_answer: {e:?}");
                     self.drain();
                     return Err(format!("OperationError: {e:?}"));
+                }
+                for line in named {
+                    self.add_remote_candidate(&line);
                 }
                 for t in &mut self.trs {
                     if added.iter().any(|(id, _)| *id == t.id) {
@@ -1302,10 +1650,11 @@ impl Peer {
             },
             (DescriptionType::Remote, SdpType::Offer) => {
                 rtc_dbg!("remote offer: {}", sdp_ice_lines(&desc.sdp));
-                let sdp = crate::sdp_norm::normalize_sdp(&desc.sdp);
+                let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let offer = SdpOffer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
-                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(offer), "offer");
+                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(offer) + named.len(), "offer");
                 // A remote offer rolls back an unanswered local one.
                 if let Some((_, added)) = self.pending.take() {
                     for t in &mut self.trs {
@@ -1317,7 +1666,10 @@ impl Peer {
                 let answer = self.rtc.sdp_api().accept_offer(offer);
                 self.drain();
                 let answer = answer.map_err(|e| format!("OperationError: {e:?}"))?;
-                self.answer = Some(answer.to_sdp_string());
+                for line in named {
+                    self.add_remote_candidate(&line);
+                }
+                self.answer = Some(self.scrub_sdp(&answer.to_sdp_string()));
                 self.set_signaling(SignalingState::HaveRemoteOffer);
                 // New m-lines are known now (MediaAdded): ontrack fires for them before the
                 // promise resolves, as in browsers.
@@ -1399,5 +1751,86 @@ impl Peer {
                 .update_connection_state(PeerConnectionState::Closed);
         }
         self.signaller.close();
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+
+    const NAME: &str = "0a1b2c3d-1111-4222-8333-444455556666.local";
+
+    fn sdp(lines: &[&str]) -> String {
+        let mut s = "v=0\r\no=str0m-0.25 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n".to_owned();
+        for l in lines {
+            s.push_str(l);
+            s.push_str("\r\n");
+        }
+        s
+    }
+
+    #[test]
+    fn host_candidates_become_names_or_go() {
+        let ip: IpAddr = "192.168.122.40".parse().unwrap();
+        let host = "a=candidate:1 1 udp 2130706175 192.168.122.40 50000 typ host";
+        let srflx = "a=candidate:2 1 udp 1694498815 203.0.113.9 61000 typ srflx raddr 192.168.122.40 rport 50000";
+        let other = "a=candidate:3 1 udp 2130706175 10.9.9.9 50001 typ host";
+        let input = sdp(&[host, srflx, other]);
+        // With a name: the host line names it, the srflx line hides its base, the unknown host goes.
+        let out = scrub_sdp_with(&input, &[(ip, Some(NAME))]);
+        assert!(out.contains(&format!("a=candidate:1 1 udp 2130706175 {NAME} 50000 typ host\r\n")), "{out}");
+        assert!(out.contains("typ srflx raddr 0.0.0.0 rport 0\r\n"), "{out}");
+        assert!(!out.contains("192.168.") && !out.contains("10.9.9.9"), "{out}");
+        assert!(out.starts_with("v=0\r\n") && out.contains("c=IN IP4 0.0.0.0\r\n"));
+        // Without mDNS (fail closed): no host line at all, the srflx stays.
+        let out = scrub_sdp_with(&input, &[(ip, None)]);
+        assert!(!out.contains("typ host"), "{out}");
+        assert!(out.contains("203.0.113.9 61000 typ srflx raddr 0.0.0.0 rport 0"), "{out}");
+        assert!(!out.contains("192.168."), "{out}");
+    }
+
+    #[test]
+    fn remote_names_are_split_out() {
+        let named = format!("a=candidate:1 1 udp 2122260223 {NAME} 54321 typ host generation 0");
+        let input = sdp(&[&named, "a=candidate:2 1 udp 1 203.0.113.9 3478 typ relay raddr 0.0.0.0 rport 0"]);
+        let (rest, lines) = split_mdns_candidates(&input);
+        assert_eq!(lines, vec![named.trim_start_matches("a=").to_owned()]);
+        assert!(!rest.contains(".local") && rest.contains("typ relay"));
+    }
+
+    #[test]
+    fn stun_xor_mapped_address() {
+        // A binding success with XOR-MAPPED-ADDRESS 203.0.113.9:61000.
+        let port = 61000u16 ^ (STUN_MAGIC >> 16) as u16;
+        let ip: Vec<u8> = [203u8, 0, 113, 9].iter().zip(STUN_MAGIC.to_be_bytes()).map(|(a, b)| a ^ b).collect();
+        let mut m = vec![0x01, 0x01, 0x00, 12];
+        m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        m.extend_from_slice(&[7; 12]);
+        m.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+        m.extend_from_slice(&port.to_be_bytes());
+        m.extend_from_slice(&ip);
+        assert_eq!(stun_mapped_address(&m), Some("203.0.113.9:61000".parse().unwrap()));
+    }
+
+    /// A registered name resolves in process, each registration is a fresh name, and a dropped
+    /// name is no longer answered.
+    #[test]
+    fn names_resolve_in_process() {
+        let n = crate::mdns::register("127.0.0.1".parse().unwrap());
+        let Some(n) = n else {
+            eprintln!("no mDNS responder here (5353 not bindable): skipped");
+            return;
+        };
+        assert!(crate::mdns::is_mdns_name(n.as_str()));
+        assert_eq!(
+            crate::mdns::resolve(n.as_str(), Duration::from_millis(100)),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        let other = crate::mdns::register("127.0.0.1".parse().unwrap()).unwrap();
+        assert_ne!(n.as_str(), other.as_str(), "a fresh name each time");
+        let s = n.as_str().to_owned();
+        drop(n);
+        // Gone once dropped (nothing else answers a random name).
+        assert_eq!(crate::mdns::resolve(&s, Duration::from_millis(300)), None);
     }
 }

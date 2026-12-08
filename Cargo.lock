@@ -9435,9 +9435,11 @@ dependencies = [
  "servo-media-streams",
  "servo-media-traits",
  "servo-media-webrtc",
+ "socket2",
  "str0m",
  "symphonia",
  "symphonia-adapter-libopus",
+ "uuid",
 ]
 
 [[package]]
