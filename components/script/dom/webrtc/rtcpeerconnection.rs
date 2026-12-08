@@ -628,15 +628,37 @@ impl RTCPeerConnection {
         event.upcast::<Event>().fire(cx, self.upcast());
     }
 
+    /// The operations chain (webrtc-pc "chain an operation"), as far as the backend needs it:
+    /// createOffer/createAnswer, setLocal/RemoteDescription and addIceCandidate reach the backend
+    /// from a queued task, in call order, so what the page does synchronously after the call
+    /// (addTrack, addTransceiver, direction, createDataChannel) is in place first, as in browsers
+    /// (WPT: addTrack while sRD(offer) is pending takes the offer's m-line).
+    fn chain(&self, op: Box<dyn FnOnce(&RTCPeerConnection) + Send>) {
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .networking_task_source()
+            .queue(task!(rtc_operation: move || {
+                let this = this.root();
+                if !this.closed.get() {
+                    op(&this);
+                }
+            }));
+    }
+
     /// createOffer / createAnswer: each call resolves with the backend's description, or
     /// rejects with its error.
     fn create_description(&self, ty: SdpType, p: &RootedPromise) {
+        let promise = TrustedPromise::new(p);
+        self.chain(Box::new(move |this| this.create_description_now(ty, promise)));
+    }
+
+    fn create_description_now(&self, ty: SdpType, promise: TrustedPromise) {
         let task_source = self
             .global()
             .task_manager()
             .networking_task_source()
             .to_sendable();
-        let promise = TrustedPromise::new(p);
         self.controller
             .borrow()
             .as_ref()
@@ -660,8 +682,12 @@ impl RTCPeerConnection {
 
     /// setLocalDescription / setRemoteDescription.
     fn set_description(&self, which: DescriptionType, desc: SessionDescription, p: &RootedPromise) {
-        let this = Trusted::new(self);
         let promise = TrustedPromise::new(p);
+        self.chain(Box::new(move |this| this.set_description_now(which, desc, promise)));
+    }
+
+    fn set_description_now(&self, which: DescriptionType, desc: SessionDescription, promise: TrustedPromise) {
+        let this = Trusted::new(self);
         let task_source = self
             .global()
             .task_manager()
@@ -834,17 +860,16 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             return p;
         }
 
-        // XXXManishearth this should be enqueued
-        // https://w3c.github.io/webrtc-pc/#enqueue-an-operation
-
-        self.controller
-            .borrow_mut()
-            .as_ref()
-            .unwrap()
-            .add_ice_candidate(IceCandidate {
-                sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
-                candidate: candidate.candidate.to_string(),
-            });
+        // On the operations chain (after a description set just before it).
+        let c = IceCandidate {
+            sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
+            candidate: candidate.candidate.to_string(),
+        };
+        self.chain(Box::new(move |this| {
+            if let Some(ctl) = this.controller.borrow().as_ref() {
+                ctl.add_ice_candidate(c);
+            }
+        }));
 
         // XXXManishearth add_ice_candidate should have a callback
         p.resolve_native(current_realm, &());
