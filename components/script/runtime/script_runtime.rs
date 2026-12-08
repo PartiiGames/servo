@@ -1341,10 +1341,40 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
     trace!("done custom root handler");
 }
 
+/// Partii (startup cut 2): the engine's build id, which SpiderMonkey writes into every encoded stencil and checks on
+/// decode (XDR's Failure_BadBuildId), and which keys the on-disk stencil cache (script/modules/stencil_cache.rs).
+/// Upstream's was the constant "Servo" (and passed the byte 'S' as the pointer: never called until stencils were
+/// encoded), so a stale stencil from another engine build would have decoded.
+///
+/// `PARTII_ENGINE_BUILD_ID` at compile time (the runtime's build sets it: mozjs archive sha256, runtime commit, fork
+/// commit, XDR format = mozjs_sys version); plus, always, this executable's size and modification time, so a
+/// replaced binary never reads an old stencil even when the compile-time id was not set.
+pub(crate) fn engine_build_id() -> &'static [u8] {
+    static ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let exe = std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .map(|m| {
+                let t = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("{}:{t}", m.len())
+            })
+            .unwrap_or_else(|_| "exe-unknown".into());
+        format!(
+            "partii-servo;{};exe={exe}",
+            option_env!("PARTII_ENGINE_BUILD_ID").unwrap_or("build-id-unset")
+        )
+        .into_bytes()
+    })
+}
+
 #[expect(unsafe_code)]
 unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
-    let servo_id = b"Servo\0";
-    unsafe { SetBuildId(build_id, servo_id[0] as *const c_char, servo_id.len()) }
+    let id = engine_build_id();
+    unsafe { SetBuildId(build_id, id.as_ptr() as *const c_char, id.len()) }
 }
 
 #[expect(unsafe_code)]
