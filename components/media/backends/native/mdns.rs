@@ -251,7 +251,7 @@ impl Mdns {
         let ifaces: Vec<Ipv4Addr> = self.joined.lock().unwrap().iter().copied().collect();
         let to = SocketAddrV4::new(GROUP, PORT);
         for i in ifaces {
-            if let Err(e) = self.sock.set_multicast_if_v4(&i) {
+            if let Err(e) = socket2::SockRef::from(&self.sock).set_multicast_if_v4(&i) {
                 debug!("webrtc mdns: multicast interface {i}: {e}");
                 continue;
             }
@@ -324,7 +324,7 @@ impl Mdns {
             } else {
                 Ipv4Addr::UNSPECIFIED
             };
-            let _ = self.sock.set_multicast_if_v4(&iface);
+            let _ = socket2::SockRef::from(&self.sock).set_multicast_if_v4(&iface);
             let _ = self.sock.send_to(&r, SocketAddrV4::new(GROUP, PORT));
             // A QU question (top bit of the class) also gets a direct answer.
             if q.unicast_response {
