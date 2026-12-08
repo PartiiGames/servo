@@ -24,13 +24,20 @@
 //! `<key>.stencil`, on a background thread (the main thread only encodes). The source text travels inside the
 //! stencil (SpiderMonkey's XDR keeps the ScriptSource), so Function.prototype.toString and error messages work.
 //!
+//! A read-only folder (`ro:`, an export bundle's `stencils/`) is used only with its `MANIFEST`: one line per file,
+//! `<sha256 of the whole file, hex> <size in bytes> <file name>` (`#` lines ignored), written by the export step after
+//! the bake. A file not listed, or whose size or sha256 differs, is rejected (Manifest) before the header checks; a
+//! folder without a readable MANIFEST is not used. Read-only files are never written or removed.
+//!
 //! File layout (little-endian): magic `PSTC` + version u32 (1) | key [32] | stencil sha256 [32] | stencil length
 //! u64 | build id length u32 + build id bytes | padding to a multiple of 8 | stencil bytes.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -66,9 +73,15 @@ pub(crate) fn folders() -> Vec<Folder> {
     let mut have_writable = false;
     for part in pref.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         match part.strip_prefix("ro:") {
-            Some(ro) => out.push(Folder { path: PathBuf::from(ro), writable: false }),
+            Some(ro) => out.push(Folder {
+                path: PathBuf::from(ro),
+                writable: false,
+            }),
             None => {
-                out.push(Folder { path: PathBuf::from(part), writable: !have_writable });
+                out.push(Folder {
+                    path: PathBuf::from(part),
+                    writable: !have_writable,
+                });
                 have_writable = true;
             },
         }
@@ -77,7 +90,13 @@ pub(crate) fn folders() -> Vec<Folder> {
 }
 
 /// The cache key: sha256 over the engine build id, URL, start line, introduction type and the source's sha256.
-pub(crate) fn key(build_id: &[u8], url: &str, line: u32, intro: Option<&str>, source: &str) -> [u8; 32] {
+pub(crate) fn key(
+    build_id: &[u8],
+    url: &str,
+    line: u32,
+    intro: Option<&str>,
+    source: &str,
+) -> [u8; 32] {
     let src = Sha256::digest(source.as_bytes());
     let mut h = Sha256::new();
     h.update(b"partii-stencil-key-v1\0");
@@ -128,10 +147,15 @@ pub(crate) enum Reject {
     BuildId,
     Length,
     Hash,
+    Manifest,
 }
 
 /// The stencil bytes' range in a file's bytes, when the file passes every check (rules 1 and 2).
-pub(crate) fn unpack(file: &[u8], k: &[u8; 32], build_id: &[u8]) -> Result<std::ops::Range<usize>, Reject> {
+pub(crate) fn unpack(
+    file: &[u8],
+    k: &[u8; 32],
+    build_id: &[u8],
+) -> Result<std::ops::Range<usize>, Reject> {
     let fixed = 4 + 4 + 32 + 32 + 8 + 4;
     if file.len() < fixed {
         return Err(Reject::Short);
@@ -156,7 +180,10 @@ pub(crate) fn unpack(file: &[u8], k: &[u8; 32], build_id: &[u8]) -> Result<std::
         return Err(Reject::BuildId);
     }
     let start = id_end.div_ceil(8) * 8;
-    let end = usize::try_from(len).ok().and_then(|l| start.checked_add(l)).ok_or(Reject::Length)?;
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|l| start.checked_add(l))
+        .ok_or(Reject::Length)?;
     if end != file.len() {
         return Err(Reject::Length);
     }
@@ -168,12 +195,31 @@ pub(crate) fn unpack(file: &[u8], k: &[u8; 32], build_id: &[u8]) -> Result<std::
 
 /// The first usable stencil for this key in the folders: (the bytes, 8-byte aligned in a Vec<u64>, and its range).
 /// A rejected file in the writable folder is removed.
-pub(crate) fn read(folders: &[Folder], k: &[u8; 32], build_id: &[u8]) -> Option<(Vec<u64>, std::ops::Range<usize>)> {
+pub(crate) fn read(
+    folders: &[Folder],
+    k: &[u8; 32],
+    build_id: &[u8],
+) -> Option<(Vec<u64>, std::ops::Range<usize>)> {
     let name = file_name(k);
     for f in folders {
         let p = f.path.join(&name);
         let Ok(bytes) = fs::read(&p) else { continue };
-        match unpack(&bytes, k, build_id) {
+        let checked = if f.writable {
+            unpack(&bytes, k, build_id)
+        } else {
+            match manifest(&f.path) {
+                None => continue,
+                Some(m) => match m.get(&name) {
+                    Some((sha, size))
+                        if *size == bytes.len() as u64 && *sha == Sha256::digest(&bytes)[..] =>
+                    {
+                        unpack(&bytes, k, build_id)
+                    },
+                    _ => Err(Reject::Manifest),
+                },
+            }
+        };
+        match checked {
             Ok(r) => {
                 // Copy into u64 storage: XDR wants the stencil 8-byte aligned (the range start is a multiple of 8).
                 let mut words = vec![0u64; bytes.len().div_ceil(8)];
@@ -190,6 +236,50 @@ pub(crate) fn read(folders: &[Folder], k: &[u8; 32], build_id: &[u8]) -> Option<
         }
     }
     None
+}
+
+type Manifest = HashMap<String, ([u8; 32], u64)>;
+
+/// A read-only folder's MANIFEST (parsed once per folder per process), or None when it has none or it doesn't parse.
+fn manifest(dir: &Path) -> Option<Arc<Manifest>> {
+    static SEEN: Mutex<Option<HashMap<PathBuf, Option<Arc<Manifest>>>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(HashMap::new)
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| {
+            let m = fs::read_to_string(dir.join("MANIFEST"))
+                .ok()
+                .and_then(|t| parse_manifest(&t));
+            if m.is_none() {
+                note(format_args!(
+                    "no usable MANIFEST in {}: folder not used",
+                    dir.display()
+                ));
+            }
+            m.map(Arc::new)
+        })
+        .clone()
+}
+
+pub(crate) fn parse_manifest(text: &str) -> Option<Manifest> {
+    let mut m = HashMap::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let mut it = line.split_whitespace();
+        let (sha, size, name) = (it.next()?, it.next()?, it.next()?);
+        if it.next().is_some() || sha.len() != 64 || name.contains('/') || name.contains('\\') {
+            return None;
+        }
+        let mut d = [0u8; 32];
+        for (i, b) in d.iter_mut().enumerate() {
+            *b = u8::from_str_radix(sha.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        m.insert(name.to_owned(), (d, size.parse().ok()?));
+    }
+    Some(m)
 }
 
 /// The bytes of a u64 buffer.
@@ -210,25 +300,41 @@ static TMP: AtomicU64 = AtomicU64::new(0);
 /// Writes the file atomically (temp file + rename) on a background thread. The writable folder only; skipped when
 /// it is over MAX_DIR_BYTES or can't be created.
 pub(crate) fn write(folders: &[Folder], k: [u8; 32], file: Vec<u8>) {
-    let Some(dir) = folders.iter().find(|f| f.writable).map(|f| f.path.clone()) else { return };
-    let _ = std::thread::Builder::new().name("StencilCacheWrite".into()).spawn(move || {
-        match write_now(&dir, &k, &file) {
-            Ok(true) => note(format_args!("write {} ({} bytes)", file_name(&k), file.len())),
-            Ok(false) => note(format_args!("write skipped: {} over the size cap", dir.display())),
+    let Some(dir) = folders.iter().find(|f| f.writable).map(|f| f.path.clone()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("StencilCacheWrite".into())
+        .spawn(move || match write_now(&dir, &k, &file) {
+            Ok(true) => note(format_args!(
+                "write {} ({} bytes)",
+                file_name(&k),
+                file.len()
+            )),
+            Ok(false) => note(format_args!(
+                "write skipped: {} over the size cap",
+                dir.display()
+            )),
             Err(e) => note(format_args!("write to {} failed: {e}", dir.display())),
-        }
-    });
+        });
 }
 
 /// Ok(false): skipped (the folder is over MAX_DIR_BYTES).
 pub(crate) fn write_now(dir: &Path, k: &[u8; 32], file: &[u8]) -> std::io::Result<bool> {
     fs::create_dir_all(dir)?;
-    let used: u64 = fs::read_dir(dir)?.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum();
+    let used: u64 = fs::read_dir(dir)?
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .map(|m| m.len())
+        .sum();
     if used + file.len() as u64 > MAX_DIR_BYTES {
         return Ok(false);
     }
     let name = file_name(k);
-    let tmp = dir.join(format!("{name}.tmp-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
+    let tmp = dir.join(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP.fetch_add(1, Ordering::Relaxed)
+    ));
     let res = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(file)?;
@@ -255,9 +361,24 @@ mod tests {
         assert_eq!(&f[r.clone()], &st[..]);
         assert_eq!(r.start % 8, 0);
         // another source, URL or engine: another key
-        assert_ne!(k, key(&id, "http://x/a.js", 1, Some("srcScript"), "let a = 2;"));
-        assert_ne!(k, key(&id, "http://x/b.js", 1, Some("srcScript"), "let a = 1;"));
-        assert_ne!(k, key(b"engine-2", "http://x/a.js", 1, Some("srcScript"), "let a = 1;"));
+        assert_ne!(
+            k,
+            key(&id, "http://x/a.js", 1, Some("srcScript"), "let a = 2;")
+        );
+        assert_ne!(
+            k,
+            key(&id, "http://x/b.js", 1, Some("srcScript"), "let a = 1;")
+        );
+        assert_ne!(
+            k,
+            key(
+                b"engine-2",
+                "http://x/a.js",
+                1,
+                Some("srcScript"),
+                "let a = 1;"
+            )
+        );
         assert_eq!(unpack(&f, &k, b"engine-2"), Err(Reject::BuildId));
         let k2 = key(&id, "http://x/b.js", 1, None, "");
         assert_eq!(unpack(&f, &k2, &id), Err(Reject::Key));
@@ -282,10 +403,19 @@ mod tests {
         let k = key(&id, "http://x/a.js", 1, None, "x");
         let st = vec![7u8; 333];
         write_now(&dir, &k, &pack(&k, &id, &st)).unwrap();
-        let folders = vec![Folder { path: dir.clone(), writable: true }];
+        let folders = vec![Folder {
+            path: dir.clone(),
+            writable: true,
+        }];
         let (w, r) = read(&folders, &k, &id).unwrap();
         assert_eq!(&bytes_of(&w)[r], &st[..]);
-        assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+        assert!(
+            fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-"))
+        );
         // a truncated file: not used, removed from the writable folder; a read-only folder's file is left alone
         let p = dir.join(file_name(&k));
         let full = fs::read(&p).unwrap();
@@ -293,9 +423,70 @@ mod tests {
         assert!(read(&folders, &k, &id).is_none());
         assert!(!p.exists());
         fs::write(&p, b"garbage").unwrap();
-        let ro = vec![Folder { path: dir.clone(), writable: false }];
+        let ro = vec![Folder {
+            path: dir.clone(),
+            writable: false,
+        }];
         assert!(read(&ro, &k, &id).is_none());
         assert!(p.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_folder_needs_its_manifest() {
+        let hexs = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let id = b"engine-1".to_vec();
+        let k = key(&id, "http://x/m.js", 1, None, "y");
+        let file = pack(&k, &id, &[9u8; 200]);
+        let name = file_name(&k);
+        let mk = |tag: &str, manifest: Option<String>| {
+            let d = std::env::temp_dir().join(format!("stencil-ro-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(&name), &file).unwrap();
+            if let Some(m) = manifest {
+                fs::write(d.join("MANIFEST"), m).unwrap();
+            }
+            d
+        };
+        let good = format!(
+            "# baked\n{} {} {name}\n",
+            hexs(&Sha256::digest(&file)),
+            file.len()
+        );
+        let cases = [
+            ("good", Some(good), true),
+            ("none", None, false),
+            (
+                "size",
+                Some(format!(
+                    "{} {} {name}\n",
+                    hexs(&Sha256::digest(&file)),
+                    file.len() + 1
+                )),
+                false,
+            ),
+            (
+                "sha",
+                Some(format!("{} {} {name}\n", "0".repeat(64), file.len())),
+                false,
+            ),
+            ("unlisted", Some(String::new()), false),
+            ("bad", Some("nonsense\n".into()), false),
+        ];
+        for (tag, m, ok) in cases {
+            let d = mk(tag, m);
+            let ro = vec![Folder {
+                path: d.clone(),
+                writable: false,
+            }];
+            assert_eq!(read(&ro, &k, &id).is_some(), ok, "{tag}");
+            assert!(
+                d.join(&name).exists(),
+                "{tag}: a read-only file is never removed"
+            );
+            let _ = fs::remove_dir_all(&d);
+        }
+        assert!(parse_manifest("ab 1 x").is_none());
     }
 }
