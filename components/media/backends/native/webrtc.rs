@@ -1040,49 +1040,9 @@ impl Peer {
                 self.dtls_connected = true;
                 self.update_pc_state();
             },
-            Event::MediaAdded(m) => {
-                if self.trs.iter().any(|t| t.mid == Some(m.mid)) {
-                    return;
-                }
-                // An addTrack transceiver of this kind with no mid yet takes the m-line, so its
-                // track is sent in the answer (webrtc-pc; Chrome and Firefox do the same).
-                let kind = if m.kind == MediaKind::Audio {
-                    MediaStreamType::Audio
-                } else {
-                    MediaStreamType::Video
-                };
-                if let Some(t) = self.trs.iter_mut().find(|t| {
-                    t.from_add_track &&
-                        t.mid.is_none() &&
-                        !t.negotiated &&
-                        !t.stopped &&
-                        !t.stop_requested &&
-                        t.kind == kind
-                }) {
-                    t.mid = Some(m.mid);
-                    t.negotiated = true;
-                    return;
-                }
-                if m.kind != MediaKind::Audio {
-                    warn!("webrtc: remote {:?} m-line {} not supported", m.kind, m.mid);
-                }
-                let (track, src) = remote_source();
-                let mut t = Tr::new(
-                    TransceiverId::new(),
-                    if m.kind == MediaKind::Audio {
-                        MediaStreamType::Audio
-                    } else {
-                        MediaStreamType::Video
-                    },
-                    RtpDirection::RecvOnly,
-                    src,
-                    track,
-                );
-                t.mid = Some(m.mid);
-                t.negotiated = true;
-                t.added_by_remote = true;
-                self.trs.push(t);
-            },
+            // str0m tells of a remote m-line only once SRTP is up; we associate them when the
+            // offer is applied (associate_remote_media), so this is a no-op for those.
+            Event::MediaAdded(m) => self.associate_remote_media(m.mid, m.kind),
             Event::MediaData(d) => {
                 let decoded = &mut self.decoded;
                 let Some(t) = self.trs.iter_mut().find(|t| t.mid == Some(d.mid)) else {
@@ -1120,6 +1080,45 @@ impl Peer {
             },
             _ => {},
         }
+    }
+
+    /// A remote m-line gets its transceiver: an addTrack one of its kind with no mid yet
+    /// (webrtc-pc; Chrome and Firefox do the same), else a new recvonly one. Done when the remote
+    /// offer is applied, so the answer, currentDirection and ontrack see it at once: waiting for
+    /// str0m's MediaAdded (only after DTLS) left a transceiver with no current direction, which
+    /// never sent.
+    fn associate_remote_media(&mut self, mid: Mid, kind: MediaKind) {
+        if self.trs.iter().any(|t| t.mid == Some(mid)) {
+            return;
+        }
+        if kind != MediaKind::Audio {
+            warn!("webrtc: remote {kind:?} m-line {mid} not supported");
+        }
+        let kind = if kind == MediaKind::Audio {
+            MediaStreamType::Audio
+        } else {
+            MediaStreamType::Video
+        };
+        if let Some(t) = self.trs.iter_mut().find(|t| {
+            t.from_add_track &&
+                t.mid.is_none() &&
+                !t.negotiated &&
+                !t.stopped &&
+                !t.stop_requested &&
+                t.kind == kind
+        }) {
+            rtc_dbg!("m-line {mid}: addTrack transceiver {}", t.id.0);
+            t.mid = Some(mid);
+            t.negotiated = true;
+            return;
+        }
+        let (track, src) = remote_source();
+        let mut t = Tr::new(TransceiverId::new(), kind, RtpDirection::RecvOnly, src, track);
+        rtc_dbg!("m-line {mid}: new recvonly transceiver {}", t.id.0);
+        t.mid = Some(mid);
+        t.negotiated = true;
+        t.added_by_remote = true;
+        self.trs.push(t);
     }
 
     fn update_pc_state(&mut self) {
@@ -1771,10 +1770,14 @@ impl Peer {
                 for line in named {
                     self.add_remote_candidate(&line);
                 }
-                self.offered = offer_mids(&sdp)
-                    .into_iter()
-                    .filter_map(|mid| self.rtc.media(mid).map(|m| (mid, m.direction())))
-                    .collect();
+                self.offered.clear();
+                for mid in offer_mids(&sdp) {
+                    let Some((d, kind)) = self.rtc.media(mid).map(|m| (m.direction(), m.kind())) else {
+                        continue;
+                    };
+                    self.associate_remote_media(mid, kind);
+                    self.offered.push((mid, d));
+                }
                 self.answer = Some(answer.to_sdp_string());
                 self.make_answer();
                 self.set_signaling(SignalingState::HaveRemoteOffer);
@@ -1809,6 +1812,7 @@ impl Peer {
                 .map(|t| to_str0m(t.direction))
                 .unwrap_or(offered);
             let d = intersect(offered, want);
+            rtc_dbg!("answer m-line {mid}: offer allows {offered:?}, transceiver {want:?} -> {d:?}");
             if self.rtc.media(mid).is_some_and(|m| m.direction() != d) {
                 // Session state only: the change belongs to this answer, no new offer.
                 self.rtc.sdp_api().set_direction(mid, d);
