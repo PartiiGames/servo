@@ -83,6 +83,8 @@ pub(crate) struct RTCDataChannel {
     ready_state: Cell<RTCDataChannelState>,
     /// bufferedAmount: grown by send(), set from the backend as SCTP drains.
     buffered_amount: Cell<u32>,
+    /// Bytes given to the backend by send() in all (bufferedAmount = backend queue + sent - accepted).
+    sent_total: Cell<u64>,
     buffered_amount_low_threshold: Cell<u32>,
     binary_type: DomRefCell<DOMString>,
     peer_connection: Dom<RTCPeerConnection>,
@@ -121,6 +123,7 @@ impl RTCDataChannel {
             id: options.id,
             ready_state: Cell::new(RTCDataChannelState::Connecting),
             buffered_amount: Cell::new(0),
+            sent_total: Cell::new(0),
             buffered_amount_low_threshold: Cell::new(0),
             binary_type: DomRefCell::new(DOMString::from_static("arraybuffer")),
             peer_connection: Dom::from_ref(peer_connection),
@@ -256,9 +259,10 @@ impl RTCDataChannel {
     }
 
     /// The backend's count of bytes not yet sent; `bufferedamountlow` when it falls to the threshold.
-    pub(crate) fn on_buffered_amount(&self, cx: &mut JSContext, n: usize) {
+    pub(crate) fn on_buffered_amount(&self, cx: &mut JSContext, queued: usize, accepted: u64) {
         let was = self.buffered_amount.get();
-        let now = n.min(u32::MAX as usize) as u32;
+        let in_flight = self.sent_total.get().saturating_sub(accepted);
+        let now = (queued as u64).saturating_add(in_flight).min(u32::MAX as u64) as u32;
         self.buffered_amount.set(now);
         let t = self.buffered_amount_low_threshold.get();
         if was > t && now <= t {
@@ -314,6 +318,7 @@ impl RTCDataChannel {
             DataChannelMessage::Binary(b) => b.len(),
         };
         controller.send_data_channel_message(&self.get_servo_media_id(), message);
+        self.sent_total.set(self.sent_total.get() + len as u64);
         self.buffered_amount
             .set(self.buffered_amount.get().saturating_add(len.min(u32::MAX as usize) as u32));
 

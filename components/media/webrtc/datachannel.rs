@@ -33,8 +33,10 @@ pub enum DataChannelEvent {
     /// A channel the remote side opened, with its parameters (ondatachannel). Backends that only
     /// know the id send NewChannel.
     NewRemote(DataChannelInit),
-    /// Bytes queued and not yet sent (`bufferedAmount`).
-    BufferedAmount(usize),
+    /// `bufferedAmount`: `queued` bytes the backend holds unsent, after it took `accepted` bytes in all
+    /// from `send()`. The DOM adds what it sent since (sent total - accepted), so back-to-back sends and
+    /// a message written and drained between two reports both count right.
+    BufferedAmount { queued: usize, accepted: u64 },
 }
 
 // https://www.w3.org/TR/webrtc/#dom-rtcdatachannelinit

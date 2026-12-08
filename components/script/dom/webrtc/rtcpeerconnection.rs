@@ -512,7 +512,9 @@ impl RTCPeerConnection {
                     DataChannelEvent::Error(error) => channel.on_error(cx, error),
                     DataChannelEvent::OnMessage(message) => channel.on_message(cx, message),
                     DataChannelEvent::StateChange(state) => channel.on_state_change(cx, state),
-                    DataChannelEvent::BufferedAmount(n) => channel.on_buffered_amount(cx, n),
+                    DataChannelEvent::BufferedAmount { queued, accepted } => {
+                        channel.on_buffered_amount(cx, queued, accepted)
+                    },
                     DataChannelEvent::NewChannel | DataChannelEvent::NewRemote(_) => unreachable!(),
                 }
             },

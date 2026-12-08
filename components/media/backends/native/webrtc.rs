@@ -607,6 +607,9 @@ struct Chan {
     queued: std::collections::VecDeque<(bool, Vec<u8>)>,
     /// The bufferedAmount the DOM was last told.
     reported: usize,
+    /// Bytes taken from send() in all, and the total the DOM was last told.
+    accepted: u64,
+    reported_accepted: u64,
 }
 
 /// What both allow: sending only if both send, receiving only if both receive.
@@ -1219,6 +1222,8 @@ impl Peer {
             open: false,
             queued: Default::default(),
             reported: 0,
+            accepted: 0,
+            reported_accepted: 0,
         });
         if cid.is_none() && self.chans.iter().filter(|c| c.cid.is_none()).count() == 1 {
             self.signaller.on_negotiation_needed(&self.controller);
@@ -1250,6 +1255,8 @@ impl Peer {
                     open: true,
                     queued: Default::default(),
                     reported: 0,
+                    accepted: 0,
+                    reported_accepted: 0,
                 });
                 self.dc_event(dc, DataChannelEvent::NewRemote(init));
                 dc
@@ -1287,16 +1294,20 @@ impl Peer {
     fn report_buffered(&mut self) {
         let mut out = vec![];
         for c in &mut self.chans {
-            let Some(cid) = c.cid.filter(|_| c.open) else { continue };
-            let sctp = self.rtc.channel(cid).map_or(0, |mut ch| ch.buffered_amount());
+            let sctp = c
+                .cid
+                .filter(|_| c.open)
+                .and_then(|cid| self.rtc.channel(cid))
+                .map_or(0, |mut ch| ch.buffered_amount());
             let n = sctp + c.queued.iter().map(|(_, d)| d.len()).sum::<usize>();
-            if n != c.reported {
+            if n != c.reported || c.accepted != c.reported_accepted {
                 c.reported = n;
-                out.push((c.dc, n));
+                c.reported_accepted = c.accepted;
+                out.push((c.dc, n, c.accepted));
             }
         }
-        for (dc, n) in out {
-            self.dc_event(dc, DataChannelEvent::BufferedAmount(n));
+        for (dc, queued, accepted) in out {
+            self.dc_event(dc, DataChannelEvent::BufferedAmount { queued, accepted });
         }
     }
 
@@ -1661,8 +1672,12 @@ impl Peer {
                     DataChannelMessage::Text(t) => (false, t.into_bytes()),
                     DataChannelMessage::Binary(b) => (true, b),
                 };
-                if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc && c.open) {
-                    c.queued.push_back((binary, data));
+                if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc) {
+                    // Counted even when not open (dropped): the DOM counted it in bufferedAmount.
+                    c.accepted += data.len() as u64;
+                    if c.open {
+                        c.queued.push_back((binary, data));
+                    }
                 }
                 self.flush_channels();
             },
