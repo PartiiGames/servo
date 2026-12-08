@@ -26,6 +26,8 @@ impl Default for JSEngineSetup {
 
 impl Drop for JSEngineSetup {
     fn drop(&mut self) {
+        // Partii (startup cut 2): the stencil encoder thread stops and is joined before JS_ShutDown.
+        crate::modules::stencil_encoder::shutdown();
         *JS_ENGINE.lock().unwrap() = None;
 
         while !self.0.can_shutdown() {

@@ -7,3 +7,4 @@ mod module_loading;
 pub(crate) mod script_module;
 pub(crate) mod stencil_cache;
 mod stencil_disk;
+pub(crate) mod stencil_encoder;
