@@ -66,6 +66,10 @@ Patches on top of webrender 0.70.0:
   updates and frame builds, texture-cache uploads and shader compiles. Servo's paint sets them when
   `PARTII_FRAME_TRACE` is on (servo_base::frame_trace); unset, a span is one `OnceLock` load.
 
+- `PARTII_WR_RTPOOL_MB=<1..64>` (gamemem stream, GATE-MEMCUTS cut 1; unset = WebRender's 64 MB): the size
+  under which the idle render target pool is never trimmed (src/resource_cache.rs `gc_render_targets`). The
+  shared atlas sizes come from Servo's paint (`PARTII_WR_TCACHE`, components/paint/painter.rs).
+
 ## Taffy (third_party/taffy, 0.14.0 from crates.io)
 - `TrackSizingFunction::has_fixed_component` counts calc() as a fixed <length-percentage> (src/style/grid.rs).
   Upstream only took plain lengths/percentages, so `repeat(auto-fill, minmax(min(100%, 260px), 1fr))` was an
