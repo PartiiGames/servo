@@ -768,6 +768,15 @@ fn resolve_stats(cx: &mut JSContext, promise: &Promise, stats: Vec<RtpStats>) {
 
 fn stats_json(st: &RtpStats) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    if st.type_ != "inbound-rtp" && st.type_ != "outbound-rtp" {
+        return format!(
+            "{{\"id\":\"{}\",\"type\":\"{}\",\"timestamp\":{}{}}}",
+            esc(&st.id),
+            st.type_,
+            st.timestamp,
+            st.extra
+        );
+    }
     let mut v = format!(
         "{{\"id\":\"{}\",\"type\":\"{}\",\"kind\":\"{}\",\"timestamp\":{},\"ssrc\":{}",
         esc(&st.id),

@@ -227,6 +227,9 @@ pub struct RtpStats {
     pub round_trip_time: Option<f64>,
     /// Milliseconds since the Unix epoch.
     pub timestamp: f64,
+    /// For the other stats types (transport, candidate-pair, local-/remote-candidate): their
+    /// fields as a JSON fragment starting with a comma; empty for RTP stats.
+    pub extra: String,
 }
 
 pub trait WebRtcSignaller: Send {

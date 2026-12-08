@@ -856,6 +856,12 @@ struct Peer {
     /// This peer's own channel (results of work done off its thread come back here).
     tx: Sender<Msg>,
     sockets: Vec<(SocketAddr, UdpSocket)>,
+    /// Candidate type ("host", "srflx", ...) by address, local and remote: getStats reports the
+    /// selected pair's types (never its addresses). partii-net reads them for its network stats.
+    local_types: Vec<(SocketAddr, &'static str)>,
+    remote_types: Vec<(SocketAddr, &'static str)>,
+    /// The selected pair from str0m's PeerStats: local, remote, current RTT.
+    selected: Option<(SocketAddr, SocketAddr, Option<Duration>)>,
     /// Each host address's published mDNS name; None: not published (fail closed).
     host_names: Vec<(IpAddr, Option<crate::mdns::Name>)>,
     stun: Stun,
@@ -916,6 +922,8 @@ impl Peer {
         let rtc = RtcConfig::new()
             .clear_codecs()
             .enable_opus(true, false)
+            // PeerStats (the selected candidate pair) for getStats.
+            .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
         let mut peer = Peer {
             rtc,
@@ -923,6 +931,9 @@ impl Peer {
             controller,
             tx: tx.clone(),
             sockets: vec![],
+            local_types: vec![],
+            remote_types: vec![],
+            selected: None,
             host_names: vec![],
             stun: Stun::default(),
             stop_sockets: Arc::new(AtomicBool::new(false)),
@@ -965,6 +976,7 @@ impl Peer {
                 continue;
             };
             let added = peer.rtc.add_local_candidate(c).is_some();
+            peer.local_types.push((addr, "host"));
             let name = crate::mdns::register(addr.ip());
             rtc_dbg!(
                 "local candidate {addr} (added: {added}) published as {}",
@@ -1167,6 +1179,11 @@ impl Peer {
                 }
             },
             Event::ChannelBufferedAmountLow(_) => self.flush_channels(),
+            Event::PeerStats(s) => {
+                self.selected = s
+                    .selected_candidate_pair
+                    .map(|p| (p.local.addr, p.remote.addr, p.current_round_trip_time));
+            },
             Event::Closed => {
                 // The peer closed (DTLS close_notify, or the SCTP association went): every channel still
                 // open fails with sctp-failure, then closes (webrtc-pc "transport closed with an error").
@@ -1744,6 +1761,7 @@ impl Peer {
         match Candidate::from_sdp_string(&n) {
             Ok(c) => {
                 rtc_dbg!("remote candidate {}", c.addr());
+                self.note_remote_type(c.addr(), &n);
                 self.rtc.add_remote_candidate(c);
             },
             Err(e) => debug!("webrtc: remote candidate {n}: {e:?}"),
@@ -1831,6 +1849,7 @@ impl Peer {
             } else if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp") {
                 let line = c.to_sdp_string();
                 if self.rtc.add_local_candidate(c).is_some() {
+                    self.local_types.push((mapped, "srflx"));
                     rtc_dbg!("srflx candidate {mapped} (base {base})");
                     // A description already went out: trickle it.
                     if self.last_local.is_some() {
@@ -2016,6 +2035,7 @@ impl Peer {
                 };
                 // Candidate lines in the shape str0m parses (sdp_norm.rs: Calls' were dropped silently).
                 let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                self.note_sdp_types(&sdp);
                 let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let answer = SdpAnswer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
@@ -2050,6 +2070,7 @@ impl Peer {
             (DescriptionType::Remote, SdpType::Offer) => {
                 rtc_dbg!("remote offer: {}", sdp_ice_lines(&desc.sdp));
                 let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                self.note_sdp_types(&sdp);
                 let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let offer = SdpOffer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
@@ -2126,6 +2147,91 @@ impl Peer {
         Some(self.scrub_sdp(&set_sdp_directions(&raw, &dirs)))
     }
 
+    /// A remote candidate's type, from its line ("... typ srflx ..."), by its address.
+    fn note_remote_type(&mut self, addr: SocketAddr, line: &str) {
+        let mut toks = line.split_ascii_whitespace();
+        let typ = toks.by_ref().find(|t| *t == "typ").and_then(|_| toks.next());
+        let typ = match typ {
+            Some("host") => "host",
+            Some("srflx") => "srflx",
+            Some("prflx") => "prflx",
+            Some("relay") => "relay",
+            _ => return,
+        };
+        self.remote_types.retain(|(a, _)| *a != addr);
+        self.remote_types.push((addr, typ));
+    }
+
+    /// The IP candidates in a remote description (str0m takes those itself).
+    fn note_sdp_types(&mut self, sdp: &str) {
+        for l in sdp.lines() {
+            let Some(body) = l.trim().strip_prefix("a=") else { continue };
+            if !body.starts_with("candidate:") {
+                continue;
+            }
+            let t: Vec<&str> = body.split_ascii_whitespace().collect();
+            let (Some(ip), Some(port)) = (t.get(4), t.get(5)) else { continue };
+            let (Ok(ip), Ok(port)) = (ip.parse::<std::net::IpAddr>(), port.parse::<u16>()) else {
+                continue;
+            };
+            self.note_remote_type(SocketAddr::new(ip, port), body);
+        }
+    }
+
+    /// transport, candidate-pair and the two candidates of the selected pair: ids, states and types
+    /// only. Addresses stay out (the page has the mDNS names it was given, nothing more).
+    fn transport_stats(&self, now: f64) -> Vec<RtpStats> {
+        let Some((local, remote, rtt)) = self.selected.filter(|_| self.ice_connected) else {
+            return vec![];
+        };
+        let ty = |list: &[(SocketAddr, &'static str)], a: SocketAddr, d: &'static str| {
+            list.iter().find(|(x, _)| *x == a).map_or(d, |(_, t)| *t)
+        };
+        let lt = ty(&self.local_types, local, "host");
+        let rt = ty(&self.remote_types, remote, "prflx");
+        let entry = |id: &str, type_: &'static str, extra: String| RtpStats {
+            id: id.into(),
+            type_,
+            kind: "",
+            ssrc: 0,
+            mid: None,
+            bytes: 0,
+            packets: 0,
+            packets_lost: 0,
+            jitter: 0.,
+            audio_level: 0.,
+            round_trip_time: None,
+            timestamp: now,
+            extra,
+        };
+        let rtt = rtt.map_or(String::new(), |d| format!(",\"currentRoundTripTime\":{}", d.as_secs_f64()));
+        let dtls = if self.dtls_connected { "connected" } else { "connecting" };
+        vec![
+            entry(
+                "T01",
+                "transport",
+                format!(",\"selectedCandidatePairId\":\"CP01\",\"dtlsState\":\"{dtls}\",\"iceState\":\"connected\""),
+            ),
+            entry(
+                "CP01",
+                "candidate-pair",
+                format!(
+                    ",\"transportId\":\"T01\",\"localCandidateId\":\"CL01\",\"remoteCandidateId\":\"CR01\",\"state\":\"succeeded\",\"nominated\":true,\"selected\":true{rtt}"
+                ),
+            ),
+            entry(
+                "CL01",
+                "local-candidate",
+                format!(",\"transportId\":\"T01\",\"candidateType\":\"{lt}\",\"protocol\":\"udp\""),
+            ),
+            entry(
+                "CR01",
+                "remote-candidate",
+                format!(",\"transportId\":\"T01\",\"candidateType\":\"{rt}\",\"protocol\":\"udp\""),
+            ),
+        ]
+    }
+
     fn stats(&self) -> Vec<RtpStats> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2153,6 +2259,7 @@ impl Peer {
                     audio_level: t.level_in,
                     round_trip_time: None,
                     timestamp: now,
+                    extra: String::new(),
                 });
             }
             if sends(t.current) || t.packets_out > 0 {
@@ -2169,9 +2276,11 @@ impl Peer {
                     audio_level: 0.,
                     round_trip_time: None,
                     timestamp: now,
+                    extra: String::new(),
                 });
             }
         }
+        v.extend(self.transport_stats(now));
         v
     }
 
