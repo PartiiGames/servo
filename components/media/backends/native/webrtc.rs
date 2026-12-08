@@ -26,7 +26,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,13 +37,15 @@ use servo_media_streams::live::{self, AudioFormat, AudioReader, AudioSource};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_webrtc::thread::InternalEvent;
 use servo_media_webrtc::{
-    BundlePolicy, DataChannelId, DataChannelInit, DataChannelMessage, DescriptionType,
+    BundlePolicy, DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage,
+    DataChannelState, DescriptionType,
     GatheringState, IceCandidate, IceConnectionState, PeerConnectionState, ResultCallback,
     RtpDirection, RtpStats, SdpType, SessionDescription, SignalingState, TransceiverId,
     TransceiverState, WebRtcController, WebRtcControllerBackend, WebRtcDataChannelResult,
     WebRtcError, WebRtcResult, WebRtcSignaller,
 };
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
@@ -207,25 +209,31 @@ enum Msg {
     Stun(String),
     /// That server's address, resolved off the peer thread.
     StunServer(SocketAddr),
+    /// createDataChannel: the DOM's id (already returned to it) and the channel's parameters.
+    CreateChannel(DataChannelId, ChannelConfig),
+    ChannelSend(DataChannelId, DataChannelMessage),
+    ChannelClose(DataChannelId),
     Quit,
 }
 
 /// servo-media's controller backend: forwards everything to the peer's own thread.
 pub struct Str0mController {
     tx: Sender<Msg>,
-    /// Ids for data channels, which never open here (see `create_data_channel`).
-    next_dc: DataChannelId,
+    /// Data channel ids, shared with the peer thread (which numbers the remote ones).
+    next_dc: Arc<AtomicUsize>,
 }
 
 impl Str0mController {
     pub fn new(signaller: Box<dyn WebRtcSignaller>, controller: WebRtcController) -> Self {
         let (tx, rx) = mpsc::channel();
         let tx2 = tx.clone();
+        let next_dc = Arc::new(AtomicUsize::new(1));
+        let next_dc2 = next_dc.clone();
         thread::Builder::new()
             .name("PartiiRtc".to_owned())
-            .spawn(move || Peer::new(signaller, controller, tx2).run(rx))
+            .spawn(move || Peer::new(signaller, controller, tx2, next_dc2).run(rx))
             .expect("spawn the WebRTC thread");
-        Str0mController { tx, next_dc: 0 }
+        Str0mController { tx, next_dc }
     }
 
     fn send(&self, m: Msg) -> WebRtcResult {
@@ -288,24 +296,26 @@ impl WebRtcControllerBackend for Str0mController {
     fn add_stream(&mut self, stream: &MediaStreamId) -> WebRtcResult {
         self.send(Msg::AddStream(*stream))
     }
-    // Data channels are not carried yet (str0m's SCTP is not wired in). A channel is created and simply never
-    // opens: readyState stays "connecting" until the page or the peer connection closes it, sends are dropped,
-    // and a remote m=application never fires ondatachannel. A page that needs one (partii-net's links) then
-    // keeps to its other path (the ws relay) instead of the page dying on an error it never expects here.
-    fn create_data_channel(&mut self, _: &DataChannelInit) -> WebRtcDataChannelResult {
-        self.next_dc += 1;
-        debug!("webrtc: data channel {} created (never opens: not supported yet)", self.next_dc);
-        Ok(self.next_dc)
+    // Data channels: str0m's SCTP (DCEP for in-band channels, out-of-band when negotiated). The id goes
+    // back to the DOM at once; the channel opens when SCTP is up (an m=application negotiated first).
+    fn create_data_channel(&mut self, init: &DataChannelInit) -> WebRtcDataChannelResult {
+        let id = self.next_dc.fetch_add(1, Ordering::Relaxed);
+        self.send(Msg::CreateChannel(id, channel_config(init)))?;
+        Ok(id)
     }
-    fn close_data_channel(&mut self, _: &DataChannelId) -> WebRtcResult {
-        Ok(())
+    fn close_data_channel(&mut self, id: &DataChannelId) -> WebRtcResult {
+        self.send(Msg::ChannelClose(*id))
     }
     fn send_data_channel_message(
         &mut self,
-        _: &DataChannelId,
-        _: &DataChannelMessage,
+        id: &DataChannelId,
+        message: &DataChannelMessage,
     ) -> WebRtcResult {
-        Ok(())
+        let m = match message {
+            DataChannelMessage::Text(t) => DataChannelMessage::Text(t.clone()),
+            DataChannelMessage::Binary(b) => DataChannelMessage::Binary(b.clone()),
+        };
+        self.send(Msg::ChannelSend(*id, m))
     }
     fn internal_event(&mut self, _: InternalEvent) -> WebRtcResult {
         Ok(())
@@ -551,6 +561,52 @@ fn receives(d: Option<RtpDirection>) -> bool {
 
 fn sends(d: Option<RtpDirection>) -> bool {
     matches!(d, Some(RtpDirection::SendRecv | RtpDirection::SendOnly))
+}
+
+/// RTCDataChannelInit as str0m's channel config (maxRetransmits wins over maxPacketLifeTime: the
+/// spec makes both an error, which the DOM checks).
+fn channel_config(init: &DataChannelInit) -> ChannelConfig {
+    ChannelConfig {
+        label: init.label.clone(),
+        ordered: init.ordered,
+        reliability: match (init.max_retransmits, init.max_packet_life_time) {
+            (Some(retransmits), _) => Reliability::MaxRetransmits { retransmits },
+            (None, Some(lifetime)) => Reliability::MaxPacketLifetime { lifetime },
+            (None, None) => Reliability::Reliable,
+        },
+        negotiated: if init.negotiated { init.id } else { None },
+        protocol: init.protocol.clone(),
+    }
+}
+
+/// A remote channel's parameters for the DOM (ondatachannel's channel).
+fn init_from_config(c: &ChannelConfig, stream_id: Option<u16>) -> DataChannelInit {
+    let (max_retransmits, max_packet_life_time) = match c.reliability {
+        Reliability::Reliable => (None, None),
+        Reliability::MaxRetransmits { retransmits } => (Some(retransmits), None),
+        Reliability::MaxPacketLifetime { lifetime } => (None, Some(lifetime)),
+    };
+    DataChannelInit {
+        label: c.label.clone(),
+        ordered: c.ordered,
+        max_packet_life_time,
+        max_retransmits,
+        protocol: c.protocol.clone(),
+        negotiated: c.negotiated.is_some(),
+        id: c.negotiated.or(stream_id),
+    }
+}
+
+/// One data channel: the DOM's id and, once str0m has it, str0m's.
+struct Chan {
+    dc: DataChannelId,
+    cid: Option<ChannelId>,
+    config: ChannelConfig,
+    open: bool,
+    /// Writes SCTP had no room for yet (sent first, in order, as it drains).
+    queued: std::collections::VecDeque<(bool, Vec<u8>)>,
+    /// The bufferedAmount the DOM was last told.
+    reported: usize,
 }
 
 /// What both allow: sending only if both send, receiving only if both receive.
@@ -802,6 +858,13 @@ struct Peer {
     stun: Stun,
     stop_sockets: Arc<AtomicBool>,
     trs: Vec<Tr>,
+    chans: Vec<Chan>,
+    next_dc: Arc<AtomicUsize>,
+    /// An m=application is in the session (negotiated, or in our applied local offer): new
+    /// channels go straight to str0m; before that, the next offer adds them.
+    has_app: bool,
+    /// Channels whose ids came from the pending offer (undone if it is replaced or rolled back).
+    pending_chans: Vec<DataChannelId>,
     pending: Option<(SdpPendingOffer, Vec<(TransceiverId, Mid)>)>,
     last_local: Option<SessionDescription>,
     answer: Option<String>,
@@ -845,6 +908,7 @@ impl Peer {
         signaller: Box<dyn WebRtcSignaller>,
         controller: WebRtcController,
         tx: Sender<Msg>,
+        next_dc: Arc<AtomicUsize>,
     ) -> Peer {
         let rtc = RtcConfig::new()
             .clear_codecs()
@@ -860,6 +924,10 @@ impl Peer {
             stun: Stun::default(),
             stop_sockets: Arc::new(AtomicBool::new(false)),
             trs: vec![],
+            chans: vec![],
+            next_dc,
+            has_app: false,
+            pending_chans: vec![],
             pending: None,
             last_local: None,
             answer: None,
@@ -964,6 +1032,8 @@ impl Peer {
             }
             next = self.drain();
             self.send_audio();
+            self.flush_channels();
+            self.report_buffered();
             self.check_liveness();
             if rtc_debug() && now.duration_since(self.last_dbg) >= Duration::from_secs(2) {
                 self.last_dbg = now;
@@ -1073,12 +1143,165 @@ impl Peer {
                     t.recv.push(pcm, d.network_time);
                 }
             },
+            Event::ChannelOpen(cid, label) => self.channel_open(cid, label),
+            Event::ChannelData(d) => {
+                if let Some(c) = self.chans.iter().find(|c| c.cid == Some(d.id)) {
+                    let m = if d.binary {
+                        DataChannelMessage::Binary(d.data)
+                    } else {
+                        DataChannelMessage::Text(String::from_utf8_lossy(&d.data).into_owned())
+                    };
+                    let dc = c.dc;
+                    self.dc_event(dc, DataChannelEvent::OnMessage(m));
+                }
+            },
+            Event::ChannelClose(cid) => {
+                if let Some(i) = self.chans.iter().position(|c| c.cid == Some(cid)) {
+                    let c = self.chans.remove(i);
+                    rtc_dbg!("data channel {} ({}) closed", c.dc, c.config.label);
+                    self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                    self.dc_event(c.dc, DataChannelEvent::Close);
+                }
+            },
+            Event::ChannelBufferedAmountLow(_) => self.flush_channels(),
             Event::MediaChanged(c) => {
                 if let Some(t) = self.trs.iter_mut().find(|t| t.mid == Some(c.mid)) {
                     t.current = Some(from_str0m(c.direction));
                 }
             },
             _ => {},
+        }
+    }
+
+    fn dc_event(&self, dc: DataChannelId, e: DataChannelEvent) {
+        self.signaller.on_data_channel_event(dc, e, &self.controller);
+    }
+
+    /// createDataChannel: straight to str0m when the session has an m=application, else the next
+    /// offer carries it (negotiationneeded, as browsers do for the first channel).
+    fn create_channel(&mut self, dc: DataChannelId, config: ChannelConfig) {
+        if let Some(n) = config.negotiated {
+            let taken = self.chans.iter().any(|c| c.config.negotiated == Some(n));
+            if taken {
+                self.dc_event(dc, DataChannelEvent::Error(WebRtcError::Backend(format!(
+                    "OperationError: data channel id {n} is in use"
+                ))));
+                self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                self.dc_event(dc, DataChannelEvent::Close);
+                return;
+            }
+        }
+        let cid = self
+            .has_app
+            .then(|| self.rtc.direct_api().create_data_channel(config.clone()));
+        rtc_dbg!("data channel {dc} ({}) created, str0m id {cid:?}", config.label);
+        self.chans.push(Chan {
+            dc,
+            cid,
+            config,
+            open: false,
+            queued: Default::default(),
+            reported: 0,
+        });
+        if cid.is_none() && self.chans.iter().filter(|c| c.cid.is_none()).count() == 1 {
+            self.signaller.on_negotiation_needed(&self.controller);
+        }
+    }
+
+    /// A channel opened: ours (by str0m id) or one the remote made (ondatachannel first).
+    fn channel_open(&mut self, cid: ChannelId, label: String) {
+        let dc = match self.chans.iter_mut().find(|c| c.cid == Some(cid)) {
+            Some(c) => {
+                c.open = true;
+                c.dc
+            },
+            None => {
+                let config = self
+                    .rtc
+                    .channel(cid)
+                    .and_then(|c| c.config().cloned())
+                    .unwrap_or(ChannelConfig {
+                        label,
+                        ..Default::default()
+                    });
+                let dc = self.next_dc.fetch_add(1, Ordering::Relaxed);
+                let init = init_from_config(&config, None);
+                self.chans.push(Chan {
+                    dc,
+                    cid: Some(cid),
+                    config,
+                    open: true,
+                    queued: Default::default(),
+                    reported: 0,
+                });
+                self.dc_event(dc, DataChannelEvent::NewRemote(init));
+                dc
+            },
+        };
+        rtc_dbg!("data channel {dc} open (str0m id {cid:?})");
+        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Open));
+        self.dc_event(dc, DataChannelEvent::Open);
+        self.flush_channels();
+    }
+
+    /// Queued writes, in order per channel, as far as SCTP takes them.
+    fn flush_channels(&mut self) {
+        for c in &mut self.chans {
+            let Some(cid) = c.cid else { continue };
+            while let Some((binary, data)) = c.queued.front() {
+                let Some(mut ch) = self.rtc.channel(cid) else {
+                    break;
+                };
+                match ch.write(*binary, data) {
+                    Ok(true) => {
+                        c.queued.pop_front();
+                    },
+                    Ok(false) => break,
+                    Err(e) => {
+                        warn!("webrtc: data channel {} write: {e:?}", c.dc);
+                        c.queued.pop_front();
+                    },
+                }
+            }
+        }
+    }
+
+    /// bufferedAmount for each open channel whose amount changed (queued here + in SCTP).
+    fn report_buffered(&mut self) {
+        let mut out = vec![];
+        for c in &mut self.chans {
+            let Some(cid) = c.cid.filter(|_| c.open) else { continue };
+            let sctp = self.rtc.channel(cid).map_or(0, |mut ch| ch.buffered_amount());
+            let n = sctp + c.queued.iter().map(|(_, d)| d.len()).sum::<usize>();
+            if n != c.reported {
+                c.reported = n;
+                out.push((c.dc, n));
+            }
+        }
+        for (dc, n) in out {
+            self.dc_event(dc, DataChannelEvent::BufferedAmount(n));
+        }
+    }
+
+    /// The pending offer that gave these channels their str0m ids is gone: the next offer adds them.
+    fn undo_pending_chans(&mut self) {
+        for dc in std::mem::take(&mut self.pending_chans) {
+            if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc) {
+                c.cid = None;
+            }
+        }
+    }
+
+    /// The session now has an m=application: channels made before it get their str0m ids.
+    fn app_ready(&mut self) {
+        if self.has_app {
+            return;
+        }
+        self.has_app = true;
+        for c in &mut self.chans {
+            if c.cid.is_none() {
+                c.cid = Some(self.rtc.direct_api().create_data_channel(c.config.clone()));
+            }
         }
     }
 
@@ -1129,7 +1352,7 @@ impl Peer {
         } else if self.disconnected_at.is_some() && self.dtls_connected {
             PeerConnectionState::Disconnected
         } else if self.pc_state == PeerConnectionState::New && !self.ice_connected {
-            if self.trs.iter().any(|t| t.negotiated) {
+            if self.has_app || self.trs.iter().any(|t| t.negotiated) {
                 PeerConnectionState::Connecting
             } else {
                 PeerConnectionState::New
@@ -1415,6 +1638,34 @@ impl Peer {
                 self.stun.server = Some(addr);
                 self.send_stun();
             },
+            Msg::CreateChannel(dc, config) => self.create_channel(dc, config),
+            Msg::ChannelSend(dc, m) => {
+                let (binary, data) = match m {
+                    DataChannelMessage::Text(t) => (false, t.into_bytes()),
+                    DataChannelMessage::Binary(b) => (true, b),
+                };
+                if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc && c.open) {
+                    c.queued.push_back((binary, data));
+                }
+                self.flush_channels();
+            },
+            Msg::ChannelClose(dc) => {
+                let Some(i) = self.chans.iter().position(|c| c.dc == dc) else {
+                    return;
+                };
+                match self.chans[i].cid {
+                    Some(cid) if self.chans[i].open => {
+                        // str0m sends the stream reset; ChannelClose finishes it.
+                        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closing));
+                        self.rtc.direct_api().close_data_channel(cid);
+                    },
+                    _ => {
+                        self.chans.remove(i);
+                        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                        self.dc_event(dc, DataChannelEvent::Close);
+                    },
+                }
+            },
             Msg::Quit => self.closed = true,
         }
         self.drain();
@@ -1631,8 +1882,19 @@ impl Peer {
                     t.mid = None;
                 }
             }
+            self.undo_pending_chans();
         }
         let mut api = self.rtc.sdp_api();
+        // Channels made before the session had an m=application: this offer adds it (str0m adds the
+        // m-line with the first one).
+        if !self.has_app {
+            for c in &mut self.chans {
+                if c.cid.is_none() {
+                    c.cid = Some(api.add_channel_with_config(c.config.clone()));
+                    self.pending_chans.push(c.dc);
+                }
+            }
+        }
         let mut added = vec![];
         for t in &mut self.trs {
             if t.stopped || t.kind != MediaStreamType::Audio {
@@ -1735,6 +1997,10 @@ impl Peer {
                 for line in named {
                     self.add_remote_candidate(&line);
                 }
+                if !self.pending_chans.is_empty() || sdp.contains("m=application") {
+                    self.pending_chans.clear();
+                    self.app_ready();
+                }
                 for t in &mut self.trs {
                     if added.iter().any(|(id, _)| *id == t.id) {
                         t.negotiated = true;
@@ -1763,12 +2029,16 @@ impl Peer {
                             t.mid = None;
                         }
                     }
+                    self.undo_pending_chans();
                 }
                 let answer = self.rtc.sdp_api().accept_offer(offer);
                 self.drain();
                 let answer = answer.map_err(|e| format!("OperationError: {e:?}"))?;
                 for line in named {
                     self.add_remote_candidate(&line);
+                }
+                if sdp.contains("m=application") {
+                    self.app_ready();
                 }
                 self.offered.clear();
                 for mid in offer_mids(&sdp) {
@@ -1788,7 +2058,9 @@ impl Peer {
                 Ok(())
             },
             (_, SdpType::Rollback) => {
-                self.pending = None;
+                if self.pending.take().is_some() {
+                    self.undo_pending_chans();
+                }
                 self.answer = None;
                 self.set_signaling(SignalingState::Stable);
                 Ok(())
@@ -1879,6 +2151,9 @@ impl Peer {
             t.send = None;
             t.recv.end();
         }
+        for c in std::mem::take(&mut self.chans) {
+            self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+        }
         self.set_signaling(SignalingState::Closed);
         if self.pc_state != PeerConnectionState::Closed {
             self.pc_state = PeerConnectionState::Closed;
@@ -1892,6 +2167,41 @@ impl Peer {
 #[cfg(test)]
 mod scrub_tests {
     use super::*;
+
+    #[test]
+    fn data_channel_options_round_trip() {
+        // partii-net's channel: unordered, maxRetransmits 0, in-band (DCEP).
+        let init = DataChannelInit {
+            label: "d".into(),
+            ordered: false,
+            max_retransmits: Some(0),
+            ..Default::default()
+        };
+        let c = channel_config(&init);
+        assert_eq!(c.label, "d");
+        assert!(!c.ordered);
+        assert_eq!(c.reliability, Reliability::MaxRetransmits { retransmits: 0 });
+        assert_eq!(c.negotiated, None);
+        let back = init_from_config(&c, Some(1));
+        assert_eq!((back.label.as_str(), back.ordered, back.max_retransmits, back.max_packet_life_time, back.negotiated, back.id),
+                   ("d", false, Some(0), None, false, Some(1)));
+        // Out-of-band (negotiated: true, id 7), max packet lifetime.
+        let init = DataChannelInit {
+            label: "n".into(),
+            negotiated: true,
+            id: Some(7),
+            max_packet_life_time: Some(250),
+            ..Default::default()
+        };
+        let c = channel_config(&init);
+        assert_eq!(c.negotiated, Some(7));
+        assert_eq!(c.reliability, Reliability::MaxPacketLifetime { lifetime: 250 });
+        let back = init_from_config(&c, None);
+        assert_eq!((back.negotiated, back.id, back.max_packet_life_time), (true, Some(7), Some(250)));
+        // negotiated: false ignores an id (the DOM would have refused it anyway).
+        let c = channel_config(&DataChannelInit { id: Some(3), ..Default::default() });
+        assert_eq!((c.negotiated, c.reliability.clone(), c.ordered), (None, Reliability::Reliable, true));
+    }
 
     #[test]
     fn answer_directions_follow_the_transceiver() {

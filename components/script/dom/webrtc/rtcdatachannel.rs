@@ -81,6 +81,9 @@ pub(crate) struct RTCDataChannel {
     negotiated: bool,
     id: Option<u16>,
     ready_state: Cell<RTCDataChannelState>,
+    /// bufferedAmount: grown by send(), set from the backend as SCTP drains.
+    buffered_amount: Cell<u32>,
+    buffered_amount_low_threshold: Cell<u32>,
     binary_type: DomRefCell<DOMString>,
     peer_connection: Dom<RTCPeerConnection>,
     droppable: DroppableRTCDataChannel,
@@ -117,6 +120,8 @@ impl RTCDataChannel {
             negotiated: options.negotiated,
             id: options.id,
             ready_state: Cell::new(RTCDataChannelState::Connecting),
+            buffered_amount: Cell::new(0),
+            buffered_amount_low_threshold: Cell::new(0),
             binary_type: DomRefCell::new(DOMString::from_static("blob")),
             peer_connection: Dom::from_ref(peer_connection),
             droppable: DroppableRTCDataChannel::new(WeakRef::new(peer_connection), servo_media_id),
@@ -243,6 +248,24 @@ impl RTCDataChannel {
         );
     }
 
+    /// The backend's count of bytes not yet sent; `bufferedamountlow` when it falls to the threshold.
+    pub(crate) fn on_buffered_amount(&self, cx: &mut JSContext, n: usize) {
+        let was = self.buffered_amount.get();
+        let now = n.min(u32::MAX as usize) as u32;
+        self.buffered_amount.set(now);
+        let t = self.buffered_amount_low_threshold.get();
+        if was > t && now <= t {
+            let event = Event::new(
+                cx,
+                &self.global(),
+                stylo_atoms::Atom::from("bufferedamountlow"),
+                EventBubbles::DoesNotBubble,
+                EventCancelable::NotCancelable,
+            );
+            event.upcast::<Event>().fire(cx, self.upcast());
+        }
+    }
+
     pub(crate) fn on_state_change(&self, cx: &mut JSContext, state: DataChannelState) {
         if let DataChannelState::Closing = state {
             let event = Event::new(
@@ -279,7 +302,13 @@ impl RTCDataChannel {
         let Some(controller) = controller.as_ref() else {
             return Err(Error::InvalidState(None));
         };
+        let len = match &message {
+            DataChannelMessage::Text(t) => t.len(),
+            DataChannelMessage::Binary(b) => b.len(),
+        };
         controller.send_data_channel_message(&self.get_servo_media_id(), message);
+        self.buffered_amount
+            .set(self.buffered_amount.get().saturating_add(len.min(u32::MAX as usize) as u32));
 
         Ok(())
     }
@@ -349,12 +378,18 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
         self.ready_state.get()
     }
 
-    // XXX We need a way to know when the underlying data transport
-    // actually sends data from its queue to decrease buffered amount.
+    /// <https://w3c.github.io/webrtc-pc/#dom-datachannel-bufferedamount>
+    fn BufferedAmount(&self) -> u32 {
+        self.buffered_amount.get()
+    }
 
-    //    fn BufferedAmount(&self) -> u32;
-    //    fn BufferedAmountLowThreshold(&self) -> u32;
-    //    fn SetBufferedAmountLowThreshold(&self, value: u32) -> ();
+    fn BufferedAmountLowThreshold(&self) -> u32 {
+        self.buffered_amount_low_threshold.get()
+    }
+
+    fn SetBufferedAmountLowThreshold(&self, value: u32) {
+        self.buffered_amount_low_threshold.set(value);
+    }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-close>
     fn Close(&self) {

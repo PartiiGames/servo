@@ -30,6 +30,11 @@ pub enum DataChannelEvent {
     Error(WebRtcError),
     OnMessage(DataChannelMessage),
     StateChange(DataChannelState),
+    /// A channel the remote side opened, with its parameters (ondatachannel). Backends that only
+    /// know the id send NewChannel.
+    NewRemote(DataChannelInit),
+    /// Bytes queued and not yet sent (`bufferedAmount`).
+    BufferedAmount(usize),
 }
 
 // https://www.w3.org/TR/webrtc/#dom-rtcdatachannelinit

@@ -457,13 +457,27 @@ impl RTCPeerConnection {
         }
 
         match event {
-            DataChannelEvent::NewChannel => {
+            DataChannelEvent::NewChannel | DataChannelEvent::NewRemote(_) => {
+                // The remote channel's label and parameters, when the backend knows them.
+                let (label, init) = match event {
+                    DataChannelEvent::NewRemote(i) => {
+                        let mut d = RTCDataChannelInit::empty();
+                        d.ordered = i.ordered;
+                        d.maxPacketLifeTime = i.max_packet_life_time;
+                        d.maxRetransmits = i.max_retransmits;
+                        d.protocol = USVString::from(i.protocol);
+                        d.negotiated = i.negotiated;
+                        d.id = i.id;
+                        (i.label, d)
+                    },
+                    _ => (String::new(), RTCDataChannelInit::empty()),
+                };
                 let Ok(channel) = RTCDataChannel::new(
                     cx,
                     &self.global(),
                     self,
-                    USVString::from(String::new()),
-                    &RTCDataChannelInit::empty(),
+                    USVString::from(label),
+                    &init,
                     Some(channel_id),
                 ) else {
                     warn!("webrtc: could not set up remote data channel {channel_id:?}");
@@ -498,7 +512,8 @@ impl RTCPeerConnection {
                     DataChannelEvent::Error(error) => channel.on_error(cx, error),
                     DataChannelEvent::OnMessage(message) => channel.on_message(cx, message),
                     DataChannelEvent::StateChange(state) => channel.on_state_change(cx, state),
-                    DataChannelEvent::NewChannel => unreachable!(),
+                    DataChannelEvent::BufferedAmount(n) => channel.on_buffered_amount(cx, n),
+                    DataChannelEvent::NewChannel | DataChannelEvent::NewRemote(_) => unreachable!(),
                 }
             },
         };
