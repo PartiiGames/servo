@@ -780,12 +780,10 @@ impl Runtime {
         };
         let wasm_enabled = pref!(js_wasm_enabled);
         cx_opts.set_wasm_(wasm_enabled);
-        if wasm_enabled {
-            // If WASM is enabled without setting the buildIdOp,
-            // initializing a module will report an out of memory error.
-            // https://dxr.mozilla.org/mozilla-central/source/js/src/wasm/WasmTypes.cpp#458
-            unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
-        }
+        // Always set (not only with WASM, whose modules report an out of memory error without it): the stencil
+        // disk tier's encode and transcoding build id read it too (Partii, startup cut 2), and SpiderMonkey
+        // calls it unchecked there.
+        unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
         cx_opts.set_wasmBaseline_(pref!(js_wasm_baseline_enabled));
         cx_opts.set_wasmIon_(pref!(js_wasm_ion_enabled));
 
@@ -1355,7 +1353,7 @@ pub(crate) fn partii_build_id_is_pinned() -> bool {
 }
 
 #[expect(unsafe_code)]
-unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
+pub(crate) unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
     // The old code passed `b"Servo\0"[0] as *const c_char`, i.e. the byte 0x53 as a pointer.
     let id = PARTII_BUILD_ID.as_bytes();
     unsafe { SetBuildId(build_id, id.as_ptr() as *const c_char, id.len()) }
