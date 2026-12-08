@@ -1350,7 +1350,6 @@ pub(crate) const PARTII_BUILD_ID: &str = env!("PARTII_BUILD_ID");
 /// True only when the build id names both the SpiderMonkey archive and the runtime commit.
 /// Stencil and self-hosted caches must stay off otherwise (a build that can't name its engine
 /// can't tell its own caches from another build's).
-#[allow(dead_code)] // used by the stencil cache (runtime half of the export cache work)
 pub(crate) fn partii_build_id_is_pinned() -> bool {
     !PARTII_BUILD_ID.contains("=none")
 }

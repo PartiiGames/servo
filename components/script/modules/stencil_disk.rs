@@ -56,6 +56,11 @@ pub(crate) struct Folder {
 
 /// The folders from the pref (empty: no disk tier).
 pub(crate) fn folders() -> Vec<Folder> {
+    // A build that can't name its engine and runtime commit can't tell its own stencils from another build's
+    // (script_runtime.rs PARTII_BUILD_ID): the disk tier stays off.
+    if !crate::runtime::script_runtime::partii_build_id_is_pinned() {
+        return Vec::new();
+    }
     let pref = servo_config::pref!(partii_stencil_cache_dir);
     let mut out = Vec::new();
     let mut have_writable = false;
