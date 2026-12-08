@@ -4993,7 +4993,7 @@ impl Document {
                 .needs_restyle
                 .get()
                 .intersects(RestyleReason::StylesheetsChanged | RestyleReason::ThemeChanged | RestyleReason::ViewportChanged) &&
-            !layout.stylist_might_have_attribute_dependency(&local_name!("style"));
+            !layout.stylist_might_have_attribute_dependency(style::LocalName::cast(&local_name!("style")));
         self.style_attribute_unselected.set(unselected);
         style_snap::log();
     }
