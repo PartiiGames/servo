@@ -1736,6 +1736,8 @@ impl ScriptThread {
 
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
+        // Partii (startup cut 2): the disk tier's stencil encodes, off the startup path.
+        crate::modules::stencil_cache::encode_pending(cx);
 
         // This must happen last to detect if any change above makes a rendering update necessary.
         self.maybe_schedule_rendering_opportunity_after_ipc_message(
