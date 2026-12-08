@@ -95,6 +95,11 @@ impl FrameQueue {
         self.frames.extend(std::iter::repeat_n([0.; 2], HALF + 1));
     }
 
+    /// Bytes the queue holds allocated (its capacity), for the player's memory log.
+    pub fn capacity_bytes(&self) -> usize {
+        self.frames.capacity() * std::mem::size_of::<[f32; 2]>()
+    }
+
     /// Frames queued ahead of the read position.
     pub fn len(&self) -> usize {
         self.frames.len().saturating_sub(HALF - 1)

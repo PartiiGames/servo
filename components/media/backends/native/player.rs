@@ -52,6 +52,87 @@ const TICK: Duration = Duration::from_millis(15);
 #[cfg(feature = "video")]
 const VIDEO_AHEAD: usize = 4;
 
+/// Live counters for the players' memory and underruns (gamemem stream, 2026-12-08), logged to the file named by
+/// `PARTII_AUDIO_PLAYER_LOG` (appended; one line at most every LOG_EVERY while a hub player plays, and one when a player
+/// is dropped). Compressed bytes still being fetched (`NativePlayer::data`) are counted here; the hub adds what its
+/// players hold (the open file, FIFO and scratch capacity) when it writes a line.
+pub(crate) mod stats {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub(crate) const LOG_EVERY: Duration = Duration::from_secs(5);
+    /// Capacity of every `NativePlayer::data` (the fetched bytes before the player opens them).
+    pub(crate) static PENDING_BYTES: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static UNDERRUN_FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+    /// What one hub player holds.
+    #[derive(Default, Clone, Copy)]
+    pub(crate) struct Held {
+        pub(crate) open_bytes: usize,
+        pub(crate) fifo_bytes: usize,
+        pub(crate) scratch_bytes: usize,
+        pub(crate) playing: bool,
+    }
+
+    pub(crate) fn pending(old_cap: usize, new_cap: usize) {
+        PENDING_BYTES.fetch_add(new_cap as i64 - old_cap as i64, Relaxed);
+    }
+
+    struct Log {
+        file: File,
+        start: Instant,
+        last: Option<Instant>,
+    }
+
+    fn log() -> Option<&'static Mutex<Log>> {
+        static LOG: OnceLock<Option<Mutex<Log>>> = OnceLock::new();
+        LOG.get_or_init(|| {
+            let path = std::env::var_os("PARTII_AUDIO_PLAYER_LOG")?;
+            let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
+            Some(Mutex::new(Log { file, start: Instant::now(), last: None }))
+        })
+        .as_ref()
+    }
+
+    pub(crate) fn enabled() -> bool {
+        log().is_some()
+    }
+
+    /// Writes a line if `force` or LOG_EVERY has passed since the last one.
+    pub(crate) fn write(force: bool, players: &[Held]) {
+        let Some(log) = log() else { return };
+        let mut log = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if !force && log.last.is_some_and(|t| now.duration_since(t) < LOG_EVERY) {
+            return;
+        }
+        log.last = Some(now);
+        let sum = |f: fn(&Held) -> usize| players.iter().map(f).sum::<usize>();
+        let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        let line = format!(
+            "partii-audio-player pid={} exe={} t={:.1} players={} playing={} pending={} open={} fifo={} scratch={} underruns={} underrun_frames={} errors={}\n",
+            std::process::id(),
+            exe,
+            now.duration_since(log.start).as_secs_f64(),
+            players.len(),
+            players.iter().filter(|h| h.playing).count(),
+            PENDING_BYTES.load(Relaxed),
+            sum(|h| h.open_bytes),
+            sum(|h| h.fifo_bytes),
+            sum(|h| h.scratch_bytes),
+            UNDERRUNS.load(Relaxed),
+            UNDERRUN_FRAMES.load(Relaxed),
+            ERRORS.load(Relaxed),
+        );
+        let _ = log.file.write_all(line.as_bytes());
+    }
+}
+
 struct PlayState {
     fifo: FrameQueue,
     src_rate: u32,
@@ -67,9 +148,33 @@ struct PlayState {
     consumed: u64,
     /// The media's duration once known (the whole file is in memory, so all of it is buffered).
     duration: Option<f64>,
+    /// The decoder has reached the end and the FIFO has its tail: a short read is the end, not an underrun.
+    at_end: bool,
+    /// Output callbacks that got fewer frames than they asked for while playing, and the frames missing.
+    underruns: u64,
+    underrun_frames: u64,
 }
 
 impl PlayState {
+    fn new() -> Self {
+        Self {
+            fifo: FrameQueue::new(),
+            src_rate: 0,
+            playing: false,
+            suspended: false,
+            volume: 1.,
+            muted: false,
+            context_muted: false,
+            playback_rate: 1.,
+            base_time: 0.,
+            consumed: 0,
+            duration: None,
+            at_end: false,
+            underruns: 0,
+            underrun_frames: 0,
+        }
+    }
+
     fn position(&self) -> f64 {
         if self.src_rate == 0 {
             return self.base_time;
@@ -105,9 +210,23 @@ impl PlayerShared {
             st.volume
         };
         let step = st.src_rate as f64 * st.playback_rate / rate as f64;
-        st.consumed += st
-            .fifo
-            .read(frames, step, |i, l, r| put(i, l * gain, r * gain));
+        let mut got = 0;
+        st.consumed += st.fifo.read(frames, step, |i, l, r| {
+            got += 1;
+            put(i, l * gain, r * gain)
+        });
+        Self::count_underrun(st, frames, got);
+    }
+
+    /// A short read while playing, before the end of the stream, is an audible gap.
+    fn count_underrun(st: &mut PlayState, asked: usize, got: usize) {
+        if got < asked && !st.at_end {
+            let missing = (asked - got) as u64;
+            st.underruns += 1;
+            st.underrun_frames += missing;
+            stats::UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+            stats::UNDERRUN_FRAMES.fetch_add(missing, Ordering::Relaxed);
+        }
     }
 }
 
@@ -184,6 +303,10 @@ trait HubPlayer {
     fn step(&mut self);
     /// After a panic in one of the calls above: stop its sound and report the error.
     fn failed(&mut self, what: String);
+    /// What it holds, for PARTII_AUDIO_PLAYER_LOG.
+    fn held(&self) -> stats::Held {
+        stats::Held::default()
+    }
 }
 
 impl HubPlayer for PlayerThread {
@@ -199,6 +322,15 @@ impl HubPlayer for PlayerThread {
     fn step(&mut self) {
         self.fill();
         self.report();
+    }
+    fn held(&self) -> stats::Held {
+        let st = self.shared.st();
+        stats::Held {
+            open_bytes: self.stream.as_ref().map_or(0, |s| s.bytes.len()),
+            fifo_bytes: st.fifo.capacity_bytes(),
+            scratch_bytes: self.scratch.capacity() * std::mem::size_of::<[f32; 2]>(),
+            playing: st.playing && !st.suspended,
+        }
     }
     fn failed(&mut self, what: String) {
         self.shared.st().playing = false;
@@ -282,6 +414,10 @@ fn run_hub<P: HubPlayer>(rx: Receiver<HubMsg<P>>) {
                     if let Some(p) = players.remove(&key) {
                         let _ = catch_unwind(AssertUnwindSafe(move || drop(p)));
                     }
+                    if stats::enabled() {
+                        let held: Vec<_> = players.values().map(|p| p.held()).collect();
+                        stats::write(true, &held);
+                    }
                 },
                 HubMsg::Cmd(key, cmd) => {
                     guard(&mut players, key, |p| p.handle(cmd));
@@ -293,6 +429,10 @@ fn run_hub<P: HubPlayer>(rx: Receiver<HubMsg<P>>) {
         let keys: Vec<u64> = players.keys().copied().collect();
         for key in keys {
             guard(&mut players, key, |p| p.step());
+        }
+        if tick && stats::enabled() {
+            let held: Vec<_> = players.values().map(|p| p.held()).collect();
+            stats::write(false, &held);
         }
     }
 }
@@ -316,19 +456,7 @@ impl NativePlayer {
         video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
     ) -> Self {
         let shared = Arc::new(PlayerShared {
-            state: Mutex::new(PlayState {
-                fifo: FrameQueue::new(),
-                src_rate: 0,
-                playing: false,
-                suspended: false,
-                volume: 1.,
-                muted: false,
-                context_muted: false,
-                playback_rate: 1.,
-                base_time: 0.,
-                consumed: 0,
-                duration: None,
-            }),
+            state: Mutex::new(PlayState::new()),
             renderer,
             renderer_carry: Mutex::new(0.),
         });
@@ -400,6 +528,7 @@ impl NativePlayer {
 
 impl Drop for NativePlayer {
     fn drop(&mut self) {
+        stats::pending(self.data.get_mut().map_or(0, |d| d.capacity()), 0);
         self.send(Cmd::Quit);
     }
 }
@@ -485,7 +614,12 @@ impl Player for NativePlayer {
             // A refetch after we already have the whole file (e.g. a DOM-side seek refetch).
             return Ok(());
         }
-        self.data.lock().unwrap().extend_from_slice(&data);
+        {
+            let mut held = self.data.lock().unwrap();
+            let cap = held.capacity();
+            held.extend_from_slice(&data);
+            stats::pending(cap, held.capacity());
+        }
         self.open_if_complete(false);
         Ok(())
     }
@@ -856,6 +990,9 @@ impl PlayerThread {
 
     fn emit(&self, event: PlayerEvent) {
         log::debug!("player event: {event:?}");
+        if matches!(event, PlayerEvent::Error(_)) {
+            stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
         if let Err(e) = self.events.send(event) {
             warn!("player: could not send event: {e:?}");
         }
@@ -990,6 +1127,7 @@ impl PlayerThread {
             let mut st = self.shared.st();
             st.src_rate = stream.as_ref().map_or(0, |s| s.rate);
             st.fifo.clear();
+            st.at_end = false;
             st.base_time = 0.;
             st.consumed = 0;
         }
@@ -1076,6 +1214,7 @@ impl PlayerThread {
         {
             let mut st = self.shared.st();
             st.fifo.clear();
+            st.at_end = false;
             st.base_time = time;
             st.consumed = 0;
         }
@@ -1113,6 +1252,7 @@ impl PlayerThread {
         if stream.finished {
             // Let the resampler play out the last frames.
             st.fifo.flush();
+            st.at_end = true;
         }
     }
 
@@ -1313,5 +1453,48 @@ mod hub_tests {
         assert_eq!(b.seek(SeekFrom::Start(2)).unwrap(), 2);
         assert_eq!(b.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf[..2], &[3, 4]);
+    }
+
+    fn test_shared() -> PlayerShared {
+        PlayerShared {
+            state: Mutex::new(PlayState::new()),
+            renderer: None,
+            renderer_carry: Mutex::new(0.),
+        }
+    }
+
+    #[test]
+    fn a_short_read_while_playing_is_an_underrun_unless_at_the_end() {
+        let sh = test_shared();
+        {
+            let mut st = sh.st();
+            st.src_rate = 48000;
+            st.playing = true;
+            st.fifo.extend(std::iter::repeat_n([0.1f32; 2], 100));
+        }
+        let mut out = vec![0f32; 2 * 256];
+        sh.mix(&mut out, 2, 48000);
+        {
+            let st = sh.st();
+            assert_eq!(st.underruns, 1);
+            assert!(st.underrun_frames >= 150, "{}", st.underrun_frames);
+        }
+        // At the end of the stream a short read is the end, not a gap.
+        sh.st().at_end = true;
+        sh.mix(&mut out, 2, 48000);
+        assert_eq!(sh.st().underruns, 1);
+        // A full read is not an underrun.
+        {
+            let mut st = sh.st();
+            st.at_end = false;
+            st.fifo.extend(std::iter::repeat_n([0.1f32; 2], 4000));
+        }
+        sh.mix(&mut out, 2, 48000);
+        assert_eq!(sh.st().underruns, 1);
+        // Paused: nothing is read, nothing counted.
+        sh.st().playing = false;
+        sh.st().fifo.clear();
+        sh.mix(&mut out, 2, 48000);
+        assert_eq!(sh.st().underruns, 1);
     }
 }
