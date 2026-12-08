@@ -100,6 +100,13 @@ impl FrameQueue {
         self.frames.capacity() * std::mem::size_of::<[f32; 2]>()
     }
 
+    /// Give back capacity well beyond what is queued (a paused or finished player's FIFO).
+    pub fn trim(&mut self) {
+        if self.frames.capacity() > 2 * self.frames.len() + 1024 {
+            self.frames.shrink_to_fit();
+        }
+    }
+
     /// Frames queued ahead of the read position.
     pub fn len(&self) -> usize {
         self.frames.len().saturating_sub(HALF - 1)

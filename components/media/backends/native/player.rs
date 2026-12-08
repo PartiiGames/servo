@@ -43,9 +43,15 @@ use symphonia::core::units::Time;
 use crate::output::{OutputSource, add_stereo, context_rate, output};
 use crate::queue::FrameQueue;
 
-/// Decode ahead of playback by this much (seconds).
+/// Decode ahead of playback by this much (seconds) while playing.
 const LOW_WATER_SECS: f64 = 0.5;
 const HIGH_WATER_SECS: f64 = 1.0;
+/// A player that is not playing (never started, paused, rewound after its end) keeps only this much decoded: enough
+/// to start at once, refilled to HIGH_WATER_SECS on the hub's step right after `play` (gamemem 12-08: a sound pool of
+/// 46 players each kept 1 s decoded plus a 1 s scratch).
+const PREROLL_SECS: f64 = 0.25;
+/// The most `NativePlayer` reserves ahead from the announced input size (a bogus Content-Length must not allocate GBs).
+const MAX_RESERVE: u64 = 256 << 20;
 const POSITION_INTERVAL: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(15);
 /// Decoded pictures kept ahead of the clock.
@@ -512,7 +518,7 @@ impl NativePlayer {
         if *opened {
             return;
         }
-        let data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         let complete = force
             || self
                 .input_size
@@ -521,9 +527,33 @@ impl NativePlayer {
                 .is_some_and(|size| size > 0 && data.len() as u64 >= size);
         if complete && !data.is_empty() {
             *opened = true;
-            self.send(Cmd::Open(Arc::new(data.clone())));
+            let bytes = take_input(&mut data);
+            drop(data);
+            self.send(Cmd::Open(bytes));
         }
     }
+}
+
+/// Reserve room for the whole announced input once, instead of doubling as chunks arrive.
+fn reserve_input(data: &mut Vec<u8>, input_size: Option<u64>) {
+    let Some(size) = input_size else { return };
+    let want = size.min(MAX_RESERVE) as usize;
+    if want > data.capacity() {
+        let cap = data.capacity();
+        data.reserve_exact(want - data.len());
+        stats::pending(cap, data.capacity());
+    }
+}
+
+/// Move the fetched bytes out for the decoder (one copy of the file, not two), trimmed to their length.
+fn take_input(data: &mut Vec<u8>) -> Arc<Vec<u8>> {
+    let cap = data.capacity();
+    let mut bytes = std::mem::take(data);
+    stats::pending(cap, 0);
+    if bytes.capacity() > bytes.len() + bytes.len() / 16 {
+        bytes.shrink_to_fit();
+    }
+    Arc::new(bytes)
 }
 
 impl Drop for NativePlayer {
@@ -588,6 +618,12 @@ impl Player for NativePlayer {
 
     fn set_input_size(&self, size: u64) -> Result<(), PlayerError> {
         *self.input_size.lock().unwrap() = Some(size);
+        {
+            let opened = self.opened.lock().unwrap();
+            if !*opened {
+                reserve_input(&mut self.data.lock().unwrap(), Some(size));
+            }
+        }
         self.open_if_complete(false);
         Ok(())
     }
@@ -615,7 +651,9 @@ impl Player for NativePlayer {
             return Ok(());
         }
         {
+            let input_size = *self.input_size.lock().unwrap();
             let mut held = self.data.lock().unwrap();
+            reserve_input(&mut held, input_size);
             let cap = held.capacity();
             held.extend_from_slice(&data);
             stats::pending(cap, held.capacity());
@@ -1228,18 +1266,42 @@ impl PlayerThread {
 
     fn fill(&mut self) {
         self.fill_video();
+        let active = {
+            let st = self.shared.st();
+            (self.want_play || st.playing) && !st.suspended
+        };
+        let Some(finished) = self.stream.as_ref().map(|s| s.finished) else {
+            return;
+        };
+        if active && !finished {
+            self.decode_ahead(LOW_WATER_SECS, HIGH_WATER_SECS);
+        } else {
+            if !finished {
+                self.decode_ahead(PREROLL_SECS, PREROLL_SECS);
+            }
+            self.release_spare();
+        }
+    }
+
+    /// Not playing (or the stream is decoded to its end): give back the scratch and the FIFO's spare capacity.
+    fn release_spare(&mut self) {
+        if self.scratch.capacity() > 0 {
+            self.scratch = Vec::new();
+        }
+        self.shared.st().fifo.trim();
+    }
+
+    /// Decode until `high` seconds are queued, if fewer than `low` are.
+    fn decode_ahead(&mut self, low: f64, high: f64) {
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
-        if stream.finished {
-            return;
-        }
         let rate = stream.rate.max(1) as f64;
         let level = self.shared.st().fifo.len();
-        if (level as f64) >= LOW_WATER_SECS * rate {
+        if (level as f64) >= low * rate {
             return;
         }
-        let target = (HIGH_WATER_SECS * rate) as usize;
+        let target = (high * rate) as usize;
         self.scratch.clear();
         while level + self.scratch.len() < target {
             if stream.next_frames(&mut self.scratch).is_none() {
@@ -1496,5 +1558,106 @@ mod hub_tests {
         sh.st().fifo.clear();
         sh.mix(&mut out, 2, 48000);
         assert_eq!(sh.st().underruns, 1);
+    }
+
+    #[test]
+    fn the_announced_input_is_reserved_once_and_moved_not_copied() {
+        let mut data = Vec::new();
+        reserve_input(&mut data, Some(1000));
+        assert!(data.capacity() >= 1000);
+        let ptr = data.as_ptr();
+        for _ in 0..10 {
+            data.extend_from_slice(&[7u8; 100]);
+        }
+        assert_eq!(data.as_ptr(), ptr, "no reallocation while the announced bytes arrive");
+        let bytes = take_input(&mut data);
+        assert_eq!(bytes.len(), 1000);
+        assert_eq!(bytes.as_ptr(), ptr, "the decoder gets the same buffer, not a copy");
+        assert_eq!(data.capacity(), 0, "the player keeps nothing");
+        // Size unknown: whatever arrived, trimmed to its length.
+        let mut data = Vec::with_capacity(4096);
+        data.extend_from_slice(&[1u8; 100]);
+        let bytes = take_input(&mut data);
+        assert_eq!(bytes.len(), 100);
+        assert!(bytes.capacity() <= 106, "{}", bytes.capacity());
+        // No announced size, or a smaller one than already reserved: nothing changes.
+        let mut data = Vec::with_capacity(64);
+        reserve_input(&mut data, None);
+        reserve_input(&mut data, Some(10));
+        assert_eq!(data.capacity(), 64);
+    }
+
+    /// A mono 16-bit PCM WAV of `secs` seconds of a 440 Hz tone.
+    fn wav(secs: f64, rate: u32) -> Vec<u8> {
+        let n = (secs * rate as f64) as u32;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&rate.to_le_bytes());
+        w.extend_from_slice(&(rate * 2).to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(n * 2).to_le_bytes());
+        for i in 0..n {
+            let v = ((i as f64 * 440. * 2. * std::f64::consts::PI / rate as f64).sin() * 8000.) as i16;
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w
+    }
+
+    fn test_player() -> PlayerThread {
+        let events = GenericCallback::new(|_| {}).expect("callback");
+        PlayerThread::new(Arc::new(test_shared()), events, None)
+    }
+
+    #[test]
+    fn decodes_ahead_only_while_playing() {
+        let rate = 44100;
+        let mut p = test_player();
+        p.open(Arc::new(wav(4., rate)));
+        let secs = |p: &PlayerThread| p.shared.st().fifo.len() as f64 / rate as f64;
+        // Opened, not playing: a preroll only, and no scratch kept.
+        let pre = secs(&p);
+        assert!(pre >= PREROLL_SECS && pre < PREROLL_SECS + 0.2, "preroll {pre} s");
+        assert_eq!(p.scratch.capacity(), 0);
+        // Playing: today's decode-ahead.
+        p.handle(Cmd::Play);
+        p.fill();
+        let ahead = secs(&p);
+        assert!(ahead >= HIGH_WATER_SECS - 0.05, "playing {ahead} s");
+        // Paused and rewound (a sound pool's reset): back to a preroll, the FIFO's capacity given back.
+        p.handle(Cmd::Pause);
+        p.handle(Cmd::Seek(0.));
+        p.fill();
+        let st = p.shared.st();
+        let len = st.fifo.len();
+        assert!((len as f64 / rate as f64) < PREROLL_SECS + 0.2, "rewound {len} frames");
+        assert!(st.fifo.capacity_bytes() <= (2 * (len + 7) + 1024) * 8, "capacity {} for {len} frames", st.fifo.capacity_bytes());
+        drop(st);
+        assert_eq!(p.scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn a_played_out_file_ends_without_underruns() {
+        let rate = 44100;
+        let mut p = test_player();
+        p.open(Arc::new(wav(1.5, rate)));
+        p.handle(Cmd::Play);
+        let mut out = vec![0f32; 2 * 441];
+        // 10 ms output callbacks at the file's rate, the player stepping every 15 ms of them (the hub's TICK).
+        for i in 0..400 {
+            p.shared.mix(&mut out, 2, rate);
+            if i % 3 == 0 {
+                p.fill();
+            }
+        }
+        let st = p.shared.st();
+        assert!(st.at_end);
+        assert_eq!(st.underruns, 0, "{} frames missing", st.underrun_frames);
     }
 }
