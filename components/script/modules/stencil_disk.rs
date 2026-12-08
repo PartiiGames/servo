@@ -89,6 +89,15 @@ pub(crate) fn folders() -> Vec<Folder> {
     out
 }
 
+/// Whether a module at this URL goes to the disk tier: not blob:, data:, about: or javascript: URLs. A blob URL is new
+/// on every page load (a fresh UUID), so its key never matches again and each start would only add a file (boat
+/// prototype 12-08: one miss and one write per warm run in every game, all blob: modules).
+pub(crate) fn cacheable_url(url: &str) -> bool {
+    !["blob:", "data:", "about:", "javascript:"]
+        .iter()
+        .any(|s| url.starts_with(s))
+}
+
 /// The cache key: sha256 over the engine build id, URL, start line, introduction type and the source's sha256.
 pub(crate) fn key(
     build_id: &[u8],
@@ -430,6 +439,21 @@ mod tests {
         assert!(read(&ro, &k, &id).is_none());
         assert!(p.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_load_urls_are_not_cached() {
+        assert!(cacheable_url("http://127.0.0.1:8000/a.js"));
+        assert!(cacheable_url("tauri://localhost/assets/index.js"));
+        assert!(cacheable_url("file:///x/a.mjs"));
+        for u in [
+            "blob:http://127.0.0.1:8000/0e1f-uuid",
+            "data:text/javascript,1",
+            "about:blank",
+            "javascript:1",
+        ] {
+            assert!(!cacheable_url(u), "{u}");
+        }
     }
 
     #[test]
