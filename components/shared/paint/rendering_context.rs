@@ -94,6 +94,23 @@ pub trait RenderingContext {
     fn release_texture(&self, surface_texture: SurfaceTexture, _texture: u32) -> Option<Surface> {
         self.destroy_texture(surface_texture)
     }
+    /// Partii: when SWGL draws WebRender's frames for this (embedder) context, `crate::swgl` points it at the
+    /// SWGL context here: the embedder's `present`, `read_to_image` and `resize` calls then reach SWGL's frames.
+    /// `None` (or the SWGL context dropped with its painter) restores this context's own.
+    fn set_swgl_redirect(&self, _swgl: Option<std::rc::Weak<dyn RenderingContext>>) {}
+}
+
+/// Partii: the SWGL context an embedder context forwards to (`RenderingContext::set_swgl_redirect`).
+#[derive(Default)]
+struct SwglRedirect(RefCell<Option<std::rc::Weak<dyn RenderingContext>>>);
+
+impl SwglRedirect {
+    fn get(&self) -> Option<Rc<dyn RenderingContext>> {
+        self.0.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+    }
+    fn set(&self, swgl: Option<std::rc::Weak<dyn RenderingContext>>) {
+        *self.0.borrow_mut() = swgl;
+    }
 }
 
 /// A rendering context that uses the Surfman library to create and manage
@@ -292,6 +309,8 @@ pub struct SoftwareRenderingContext {
     size: Cell<PhysicalSize<u32>>,
     surfman_rendering_info: SurfmanRenderingContext,
     swap_chain: SwapChain<Device>,
+    /// Partii: SWGL's context when it draws for this one.
+    swgl_redirect: SwglRedirect,
 }
 
 /// Partii: a surfman connection that doesn't abort the process without libwayland-client.
@@ -351,6 +370,7 @@ impl SoftwareRenderingContext {
             size: Cell::new(size),
             surfman_rendering_info,
             swap_chain,
+            swgl_redirect: SwglRedirect::default(),
         })
     }
 }
@@ -369,6 +389,9 @@ impl RenderingContext for SoftwareRenderingContext {
     }
 
     fn read_to_image(&self, source_rectangle: DeviceIntRect) -> Option<RgbaImage> {
+        if let Some(swgl) = self.swgl_redirect.get() {
+            return swgl.read_to_image(source_rectangle);
+        }
         self.surfman_rendering_info.read_to_image(source_rectangle)
     }
 
@@ -388,14 +411,23 @@ impl RenderingContext for SoftwareRenderingContext {
 
         self.size.set(size);
 
-        let device = &mut self.surfman_rendering_info.device.borrow_mut();
-        let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let size = Size2D::new(size.width as i32, size.height as i32);
-        let _ = self.swap_chain.resize(device, context, size);
+        {
+            let device = &mut self.surfman_rendering_info.device.borrow_mut();
+            let context = &mut self.surfman_rendering_info.context.borrow_mut();
+            let size = Size2D::new(size.width as i32, size.height as i32);
+            let _ = self.swap_chain.resize(device, context, size);
+        }
+        if let Some(swgl) = self.swgl_redirect.get() {
+            swgl.resize(size);
+        }
     }
 
     #[servo_tracing::instrument(skip_all, name = "SoftwareRenderingContext::present")]
     fn present(&self) {
+        if let Some(swgl) = self.swgl_redirect.get() {
+            swgl.present();
+            return;
+        }
         let _span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::PresentSwap);
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
@@ -435,6 +467,10 @@ impl RenderingContext for SoftwareRenderingContext {
     fn swgl_target(&self) -> crate::swgl::SwglTarget {
         crate::swgl::SwglTarget::Offscreen
     }
+
+    fn set_swgl_redirect(&self, swgl: Option<std::rc::Weak<dyn RenderingContext>>) {
+        self.swgl_redirect.set(swgl);
+    }
 }
 
 /// A [`RenderingContext`] that uses the `surfman` library to render to a
@@ -451,6 +487,8 @@ pub struct WindowRenderingContext {
     surfman_context: SurfmanRenderingContext,
     /// Partii: the window for SWGL's present (`crate::swgl`).
     swgl_target: Cell<crate::swgl::SwglTarget>,
+    /// Partii: SWGL's context when it draws for this one.
+    swgl_redirect: SwglRedirect,
 }
 
 /// Partii: the SWGL present target of a raw window (X11 window id, or Wayland display and surface).
@@ -529,6 +567,7 @@ impl WindowRenderingContext {
             size: Cell::new(size),
             surfman_context,
             swgl_target: Cell::new(swgl_target),
+            swgl_redirect: SwglRedirect::default(),
         })
     }
 
@@ -617,6 +656,9 @@ impl RenderingContext for WindowRenderingContext {
     }
 
     fn read_to_image(&self, source_rectangle: DeviceIntRect) -> Option<RgbaImage> {
+        if let Some(swgl) = self.swgl_redirect.get() {
+            return swgl.read_to_image(source_rectangle);
+        }
         self.surfman_context.read_to_image(source_rectangle)
     }
 
@@ -629,10 +671,18 @@ impl RenderingContext for WindowRenderingContext {
             Ok(..) => self.size.set(size),
             Err(error) => warn!("Error resizing surface: {error:?}"),
         }
+        if let Some(swgl) = self.swgl_redirect.get() {
+            swgl.resize(size);
+        }
     }
 
     #[servo_tracing::instrument(skip_all, name = "WindowRenderingContext::present")]
     fn present(&self) {
+        // Partii (SWGL): SWGL draws this window's frames; its present puts them on the window.
+        if let Some(swgl) = self.swgl_redirect.get() {
+            swgl.present();
+            return;
+        }
         let span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::PresentSwap);
         if let Err(error) = self.surfman_context.present_bound_surface() {
             warn!("Error presenting surface: {error:?}");
@@ -674,6 +724,10 @@ impl RenderingContext for WindowRenderingContext {
 
     fn swgl_target(&self) -> crate::swgl::SwglTarget {
         self.swgl_target.get()
+    }
+
+    fn set_swgl_redirect(&self, swgl: Option<std::rc::Weak<dyn RenderingContext>>) {
+        self.swgl_redirect.set(swgl);
     }
 }
 

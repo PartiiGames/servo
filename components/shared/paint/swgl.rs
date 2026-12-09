@@ -127,7 +127,10 @@ mod linux {
                     context.size.get().width,
                     context.size.get().height
                 ));
-                (Rc::new(context), Some(swgl))
+                let context: Rc<dyn RenderingContext> = Rc::new(context);
+                // The embedder presents, reads and resizes its own context: those calls now reach SWGL.
+                system.set_swgl_redirect(Some(Rc::downgrade(&context)));
+                (context, Some(swgl))
             },
             Err(reason) => {
                 say(&format!("fallback {reason}"));
@@ -291,12 +294,13 @@ mod linux {
             if size.width == 0 || size.height == 0 || size == self.size.get() {
                 return;
             }
+            // Set first: the system context forwards its resize back here (set_swgl_redirect), which then
+            // returns at once.
+            self.size.set(size);
             self.system.resize(size);
             if let Err(error) = self.present.borrow_mut().resize(size) {
                 say(&format!("resize to {}x{} failed: {error}", size.width, size.height));
-                return;
             }
-            self.size.set(size);
             self.init_framebuffer();
         }
 
@@ -638,6 +642,9 @@ mod linux {
             }
 
             fn put(&self, w: u32, h: u32) -> Result<(), String> {
+                if self.image.is_null() {
+                    return Err("no X image (a resize failed)".into());
+                }
                 X_ERROR.store(false, Ordering::SeqCst);
                 unsafe {
                     let previous = (self.xlib.XSetErrorHandler)(Some(note_error));
