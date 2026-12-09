@@ -226,6 +226,10 @@ impl Painter {
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
         let gl_renderer = webrender_gl.get_string(RENDERER);
+        #[cfg(target_os = "linux")]
+        let swgl_on = swgl_context.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let swgl_on = false;
         // Partii (SWGL): no SWGL in this build (macOS, iOS, Windows, Android); say so, and refuse PARTII_SWGL=1.
         #[cfg(not(target_os = "linux"))]
         {
@@ -310,7 +314,10 @@ impl Painter {
                 enable_aa: pref!(gfx_text_antialiasing_enabled),
                 enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
-                enable_dithering: true,
+                // Partii (SWGL): SWGL's shader set has no DITHERING variants (upstream builds none), so a
+                // gradient program would have no SWGL implementation (S2 smoke: hexii aborted in
+                // BindAttribLocation). Off with SWGL only.
+                enable_dithering: !swgl_on,
                 clear_color,
                 upload_method,
                 workers,
@@ -334,10 +341,8 @@ impl Painter {
                 // Partii (SWGL): as WebRender's own software setups (wrench --software, Gecko's SWGL): caches
                 // are cleared by scissored clears, not quads (a quad clear sets glDepthFunc(GL_ALWAYS), which SWGL
                 // does not implement), and SWGL's advanced blend equations are used for mix-blend-mode.
-                #[cfg(target_os = "linux")]
-                clear_caches_with_quads: swgl_context.is_none(),
-                #[cfg(target_os = "linux")]
-                allow_advanced_blend_equation: swgl_context.is_some(),
+                clear_caches_with_quads: !swgl_on,
+                allow_advanced_blend_equation: swgl_on,
                 #[cfg(target_os = "linux")]
                 compositor_config: match swgl_context {
                     Some(swgl) if std::env::var("PARTII_SWGL_COMPOSITOR").as_deref() != Ok("draw") => {

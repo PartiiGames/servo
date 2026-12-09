@@ -103,7 +103,10 @@ feature, Linux only: components/paint and components/shared/paint enable it for 
 SWGL is WebRender's software GL; Partii uses it instead of llvmpipe on a software GL (paint_api `swgl`, SWGL plan
 harness/perf/swgl-plan.txt in the runtime).
 
-Patches on top of swgl 0.70.0 (build.rs only):
-- gl.cc is compiled with clang whatever CC/CXX the rest of the build uses (GCC takes hours on it, GCC bug 99785):
+Patches on top of swgl 0.70.0:
+- src/gl.cc: an unknown shader name is printed on stderr in every build ("swgl: unknown shader <name>"; upstream
+  prints it with printf only in debug builds). SWGL builds no DITHERING variants, so the painter turns WebRender's
+  dithering off when SWGL draws.
+- build.rs: gl.cc is compiled with clang whatever CC/CXX the rest of the build uses (GCC takes hours on it, GCC bug 99785):
   `PARTII_SWGL_CXX` overrides the compiler, a CXX that is already clang is kept.
-- `-Os` (our shipped profiles' opt-level "s") is lifted to `-O2` like upstream's `-Oz`: SWGL relies on inlining.
+- build.rs: `-Os` (our shipped profiles' opt-level "s") is lifted to `-O2` like upstream's `-Oz`: SWGL relies on inlining.

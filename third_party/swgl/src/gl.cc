@@ -1464,7 +1464,9 @@ void ShaderSourceByName(GLuint shader, char* name) {
   Shader& s = ctx->shaders[shader];
   s.loader = load_shader(name);
   if (!s.loader) {
-    debugf("unknown shader %s\n", name);
+    // Partii: on stderr in every build (a program with no SWGL implementation aborts later, in
+    // BindAttribLocation or LinkProgram; this names it).
+    fprintf(stderr, "swgl: unknown shader %s\n", name);
   }
 }
 
