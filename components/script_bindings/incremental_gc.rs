@@ -259,6 +259,26 @@ unsafe extern "C" {
     fn partii_barrier_tracer_layout(out: *mut usize);
     fn partii_trace_stack_roots(cx: *mut js::jsapi::JSContext, trc: *mut JSTracer);
     fn partii_zone_gc_state(obj: *mut JSObject) -> u32;
+    fn partii_set_finish_marking_tracer(
+        cx: *mut js::jsapi::JSContext,
+        op: Option<unsafe extern "C" fn(*mut JSTracer, *mut std::os::raw::c_void)>,
+        data: *mut std::os::raw::c_void,
+    ) -> bool;
+    fn partii_finish_marking_tracer_built() -> bool;
+}
+
+#[cfg(not(partii_gc_shim))]
+unsafe fn partii_finish_marking_tracer_built() -> bool {
+    false
+}
+
+#[cfg(not(partii_gc_shim))]
+unsafe fn partii_set_finish_marking_tracer(
+    _: *mut js::jsapi::JSContext,
+    _: Option<unsafe extern "C" fn(*mut JSTracer, *mut std::os::raw::c_void)>,
+    _: *mut std::os::raw::c_void,
+) -> bool {
+    false
 }
 
 #[cfg(not(partii_gc_shim))]
@@ -328,12 +348,39 @@ pub unsafe fn black_remark(
     }
 }
 
+/// The finish-marking remark (Partii's SpiderMonkey patch, `JS_SetFinishMarkingTracer`): installs
+/// `op` (or removes it, `None`) as the tracer SpiderMonkey runs inside the GC, with its marking
+/// tracer in black, each time marking of a sweep group ends, before that group is swept. There the
+/// same re-trace as the black remark (Rust roots, JS stack roots, the Rust fields of every marked
+/// reflector, through `remark`) finds an edge moved behind marking's back once per GC, instead of
+/// before every slice. Returns false when the linked SpiderMonkey lacks the patch (or the shim is
+/// out): the caller keeps the black remark before every slice.
+///
+/// # Safety
+/// `cx` is this thread's context; the heap is idle.
+pub unsafe fn set_finish_marking_tracer(
+    cx: *mut js::jsapi::JSContext,
+    op: Option<unsafe extern "C" fn(*mut JSTracer, *mut std::os::raw::c_void)>,
+    data: *mut std::os::raw::c_void,
+) -> bool {
+    if cx.is_null() || !black_remark_available() {
+        return false;
+    }
+    unsafe { partii_set_finish_marking_tracer(cx, op, data) }
+}
+
+/// Whether the linked SpiderMonkey has the finish-marking tracer (`set_finish_marking_tracer`).
+pub fn finish_marking_tracer_built() -> bool {
+    black_remark_available() && unsafe { partii_finish_marking_tracer_built() }
+}
+
 /// Traces this thread's JS stack roots and AutoGCRooters with `trc` (a black-remark tracer):
 /// the `Rooted<T>`s that `rooted!` makes, which SpiderMonkey scans only when a GC starts. A value
 /// taken out of a traced container into one of them while marking runs is covered by this.
 ///
 /// # Safety
-/// `cx` is this thread's context; `trc` comes from the black remark; not inside a GC slice.
+/// `cx` is this thread's context; `trc` comes from the black remark (not inside a GC slice) or is
+/// the marking tracer handed to the finish-marking tracer.
 pub unsafe fn trace_stack_roots(cx: *mut js::jsapi::JSContext, trc: *mut JSTracer) {
     if cx.is_null() || trc.is_null() || !black_remark_available() {
         return;
@@ -693,10 +740,27 @@ mod tests {
         oOps: ptr::null(),
     };
 
+    /// How the moved-edge test covers the move: not at all (the control), with the black remark
+    /// right after it (as before every slice), or with the finish-marking remark inside the GC.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cover {
+        Nothing,
+        BlackRemark,
+        FinishMarking,
+    }
+    /// Reflectors the test's finish-marking tracer re-traced.
+    static FINISH_TRACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn test_finish_marking(trc: *mut JSTracer, _: *mut std::os::raw::c_void) {
+        let (_, traced) = unsafe { remark(trc) };
+        FINISH_TRACED.fetch_add(traced, Ordering::SeqCst);
+    }
+
     /// owner2 sits at the end of a long chain (marked late) and holds the child in a Rust field.
     /// Mid-mark, owner1 is created (allocated black, never traced by this GC) and the child moves
-    /// from owner2's field to owner1's with no barrier. Without the black remark (the control run)
-    /// the child is lost; with it, it survives.
+    /// from owner2's field to owner1's with no barrier. Without a remark (the control run) the
+    /// child is lost; with the black remark, or with the finish-marking remark (SpiderMonkey with
+    /// partii-finish-marking-tracer.patch), it survives. PARTII_REQUIRE_FINISH_MARK=1 makes a
+    /// SpiderMonkey without the patch a failure instead of a skipped third run.
     #[test]
     fn black_remark_catches_a_moved_edge() {
         if !cfg!(partii_gc_shim) {
@@ -727,8 +791,25 @@ mod tests {
             let cx = &mut realm;
             JS_SetGCParameter(cx, JSGCParamKey::JSGC_INCREMENTAL_GC_ENABLED, 1);
 
+            let require_finish =
+                std::env::var("PARTII_REQUIRE_FINISH_MARK").is_ok_and(|v| v == "1");
+            let has_finish = set_finish_marking_tracer(cx.raw_cx(), None, ptr::null_mut());
+            assert!(
+                has_finish || !require_finish,
+                "PARTII_REQUIRE_FINISH_MARK=1 but the linked SpiderMonkey has no finish-marking tracer"
+            );
+            if !has_finish {
+                eprintln!(
+                    "black_remark_catches_a_moved_edge: finish-marking run skipped (SpiderMonkey without the patch)"
+                );
+            }
+            let mut covers = vec![Cover::Nothing, Cover::BlackRemark];
+            if has_finish {
+                covers.push(Cover::FinishMarking);
+            }
             let mut outcomes = vec![];
-            for with_remark in [false, true] {
+            for cover in covers {
+                let with_remark = cover != Cover::Nothing;
                 // A child the previous round left alive (the control run's move need not lose
                 // it) is garbage now; collect it before the flag is reset.
                 JS_GC(cx, GCReason::API);
@@ -768,6 +849,14 @@ mod tests {
                 // Only the chain leads to owner2 now: no root holds it, so marking reaches it
                 // late (roots are marked in the first slice, the chain one budget at a time).
                 o2.set(js::jsval::UndefinedValue());
+                FINISH_TRACED.store(0, Ordering::SeqCst);
+                if cover == Cover::FinishMarking {
+                    assert!(set_finish_marking_tracer(
+                        cx.raw_cx(),
+                        Some(test_finish_marking),
+                        ptr::null_mut()
+                    ));
+                }
                 PrepareForFullGC(cx);
                 StartIncrementalGC(cx, GCOptions::Normal, GCReason::API, &work_budget(1));
                 // The first slices can still be preparing (the background unmark task), before
@@ -823,7 +912,7 @@ mod tests {
                 let moved =
                     FIELD2.with(|h| std::mem::replace(&mut *h.get_unsafe(), ptr::null_mut()));
                 FIELD1.with(|h| *h.get_unsafe() = moved);
-                if with_remark {
+                if cover == Cover::BlackRemark {
                     let done = black_remark(cx.raw_cx(), None);
                     assert!(
                         done.traced >= 1 && done.edges >= 1,
@@ -831,6 +920,17 @@ mod tests {
                     );
                 }
                 FinishIncrementalGC(cx, GCReason::API);
+                if cover == Cover::FinishMarking {
+                    assert!(set_finish_marking_tracer(
+                        cx.raw_cx(),
+                        None,
+                        ptr::null_mut()
+                    ));
+                    assert!(
+                        FINISH_TRACED.load(Ordering::SeqCst) >= 1,
+                        "SpiderMonkey never ran the finish-marking tracer"
+                    );
+                }
                 if !with_remark {
                     assert_eq!(
                         OWNER1_TRACES.load(Ordering::SeqCst),
@@ -839,7 +939,7 @@ mod tests {
                     );
                 }
                 let died = CHILD_FINALIZED.load(Ordering::SeqCst);
-                outcomes.push((with_remark, owner2_reached, died, slices));
+                outcomes.push((cover, owner2_reached, died, slices));
                 if died {
                     FIELD1.with(|h| *h.get_unsafe() = ptr::null_mut());
                 }
@@ -866,11 +966,12 @@ mod tests {
                 control_died,
                 "without the remark the moved child survived, so the test can't show the remark matters: {outcomes:?}"
             );
-            let (_, _, died, _) = outcomes[1];
-            assert!(
-                !died,
-                "the child moved into an already-marked owner was collected despite the black remark"
-            );
+            for (cover, _, died, _) in &outcomes[1..] {
+                assert!(
+                    !died,
+                    "the child moved into an already-marked owner was collected despite {cover:?}: {outcomes:?}"
+                );
+            }
         }
     }
 
@@ -903,7 +1004,7 @@ mod tests {
     /// mid-mark. With `with_remark` the black remark runs before the next slice, as the scheduler
     /// does before every slice. Returns whether the upgraded object was finalized (it is still
     /// held, so true is a use-after-free in waiting).
-    fn weak_upgrade_mid_mark(with_remark: bool) -> bool {
+    fn weak_upgrade_mid_mark(cover: Cover) -> bool {
         let engine = engine();
         let mut runtime = Runtime::new(engine.handle());
         let cx = runtime.cx();
@@ -920,6 +1021,12 @@ mod tests {
             let cx = &mut realm;
             WEAK_CX.store(cx.raw_cx(), Ordering::SeqCst);
             JS_SetGCParameter(cx, JSGCParamKey::JSGC_INCREMENTAL_GC_ENABLED, 1);
+            if cover == Cover::FinishMarking {
+                assert!(
+                    set_finish_marking_tracer(cx.raw_cx(), Some(weak_stack_roots), ptr::null_mut()),
+                    "no finish-marking tracer in this SpiderMonkey"
+                );
+            }
 
             // A long chain from the global, so marking takes many slices.
             rooted!(&in(cx) let mut chain = js::jsval::UndefinedValue());
@@ -975,7 +1082,7 @@ mod tests {
             }
             // The upgrade: the weak edge's target goes into a root that marking already scanned.
             rooted!(&in(cx) let held = weak);
-            if with_remark {
+            if cover == Cover::BlackRemark {
                 let done = black_remark(cx.raw_cx(), Some((weak_stack_roots, ptr::null_mut())));
                 assert!(done.edges >= 1, "the black remark shaded the held object");
             }
@@ -992,6 +1099,9 @@ mod tests {
             }
             let finalized = WEAK_FINALIZED.load(Ordering::SeqCst);
             assert_eq!(held.get(), weak);
+            if cover == Cover::FinishMarking {
+                set_finish_marking_tracer(cx.raw_cx(), None, ptr::null_mut());
+            }
             WEAK_CX.store(ptr::null_mut(), Ordering::SeqCst);
             finalized
         }
@@ -1004,7 +1114,7 @@ mod tests {
         if std::env::var_os(WEAK_CHILD_ENV).is_none() {
             return;
         }
-        let finalized = weak_upgrade_mid_mark(false);
+        let finalized = weak_upgrade_mid_mark(Cover::Nothing);
         println!("partii-weak-control: finalized {finalized}");
     }
 
@@ -1073,10 +1183,42 @@ mod tests {
         // The real run, with the same zeal mode: the validator runs here too when it is built in.
         // Set before the engine starts (each nextest test is its own process).
         unsafe { std::env::set_var("JS_GC_ZEAL", "11") };
-        let finalized = weak_upgrade_mid_mark(true);
+        let finalized = weak_upgrade_mid_mark(Cover::BlackRemark);
         assert!(
             !finalized,
             "the object upgraded mid-mark was finalized despite the black remark"
+        );
+    }
+
+    /// The same weak upgrade, covered by the finish-marking remark alone (the JS stack roots
+    /// re-traced inside the GC when marking ends), under the zeal 11 validator when it is built
+    /// in. Skipped on a SpiderMonkey without the patch unless PARTII_REQUIRE_FINISH_MARK=1.
+    #[test]
+    fn weak_upgrade_mid_mark_survives_finish_remark() {
+        if !cfg!(partii_gc_shim) {
+            eprintln!(
+                "weak_upgrade_mid_mark_survives_finish_remark: skipped, built without the shim"
+            );
+            return;
+        }
+        let require = std::env::var("PARTII_REQUIRE_FINISH_MARK").is_ok_and(|v| v == "1");
+        {
+            if !finish_marking_tracer_built() {
+                assert!(
+                    !require,
+                    "PARTII_REQUIRE_FINISH_MARK=1 but the linked SpiderMonkey has no finish-marking tracer"
+                );
+                eprintln!(
+                    "weak_upgrade_mid_mark_survives_finish_remark: skipped, SpiderMonkey without the patch"
+                );
+                return;
+            }
+        }
+        unsafe { std::env::set_var("JS_GC_ZEAL", "11") };
+        let finalized = weak_upgrade_mid_mark(Cover::FinishMarking);
+        assert!(
+            !finalized,
+            "the object upgraded mid-mark was finalized despite the finish-marking remark"
         );
     }
 }

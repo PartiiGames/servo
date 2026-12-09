@@ -74,4 +74,29 @@ void partii_trace_stack_roots(JSContext* cx, JSTracer* trc) {
   rcx->traceAllGCRooters(trc);
 }
 
+// Installs (op non-null) or removes SpiderMonkey's finish-marking tracer (JS_SetFinishMarkingTracer,
+// Partii's SpiderMonkey patch partii-finish-marking-tracer.patch): op runs with the marking tracer,
+// in black, each time marking of a sweep group ends, inside the GC. Returns false when these headers
+// come from a SpiderMonkey without the patch (the caller keeps the black remark before every slice).
+bool partii_set_finish_marking_tracer(JSContext* cx, JSTraceDataOp op, void* data) {
+#ifdef JS_PARTII_FINISH_MARKING_TRACER
+  JS_SetFinishMarkingTracer(cx, op, data);
+  return true;
+#else
+  (void)cx;
+  (void)op;
+  (void)data;
+  return false;
+#endif
+}
+
+// Whether these headers have the finish-marking tracer (no context needed).
+bool partii_finish_marking_tracer_built() {
+#ifdef JS_PARTII_FINISH_MARKING_TRACER
+  return true;
+#else
+  return false;
+#endif
+}
+
 }  // extern "C"

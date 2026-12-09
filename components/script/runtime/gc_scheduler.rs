@@ -150,6 +150,17 @@ struct Config {
     /// `Window::suspend` runs its own full GC at once (upstream), instead of asking for a scheduled
     /// one on a later turn: `PARTII_GC_SUSPEND_FULL=1`.
     suspend_full: bool,
+    /// The finish-marking remark (`finish_marking`, Partii's SpiderMonkey patch): the re-trace runs
+    /// once inside the GC when marking of a sweep group ends, and the black remark before every
+    /// slice is skipped. On with incremental marking when the linked SpiderMonkey has the patch,
+    /// unless `PARTII_GC_FINISH_MARK=0`.
+    finish_mark: bool,
+    /// Keep the black remark before every slice even with the finish-marking remark installed:
+    /// `PARTII_GC_REMARK_EVERY_SLICE=1` (the fallback; costs what it did before).
+    remark_every_slice: bool,
+    /// The gray-roots remark (`gray_roots`): on unless `PARTII_GC_GRAY_REMARK=0`, a test switch
+    /// only (the moved-edge stress test's control turns every remark off to show the hazard).
+    gray_remark: bool,
 }
 
 fn env_ms(name: &str, default: u64) -> Duration {
@@ -291,6 +302,12 @@ fn config() -> &'static Config {
             std::env::var("PARTII_GC_REMARK_UNYIELDED").as_deref(),
             Ok("1")
         ),
+        finish_mark: !matches!(std::env::var("PARTII_GC_FINISH_MARK").as_deref(), Ok("0")),
+        remark_every_slice: matches!(
+            std::env::var("PARTII_GC_REMARK_EVERY_SLICE").as_deref(),
+            Ok("1")
+        ),
+        gray_remark: !matches!(std::env::var("PARTII_GC_GRAY_REMARK").as_deref(), Ok("0")),
     })
 }
 
@@ -382,6 +399,14 @@ thread_local! {
     static ROOTS_TRACER: Cell<Option<(RootsTracer, *mut c_void)>> = const { Cell::new(None) };
     /// The GC slice callback that was installed before ours.
     static PREVIOUS_SLICE_CALLBACK: Cell<GCSliceCallback> = const { Cell::new(None) };
+    /// SpiderMonkey runs `finish_marking` on this thread (its finish-marking tracer is installed).
+    static FINISH_HOOK: Cell<bool> = const { Cell::new(false) };
+    /// A slice of the current GC ended since `finish_marking` last re-traced: script may have
+    /// moved an edge since.
+    static FINISH_DIRTY: Cell<bool> = const { Cell::new(false) };
+    /// Finish-marking remarks in the current GC: count, reflectors re-traced, longest, total.
+    static FINISH_REMARKS: Cell<(u32, usize, Duration, Duration)> =
+        const { Cell::new((0, 0, Duration::ZERO, Duration::ZERO)) };
 }
 
 type RootsTracer = unsafe extern "C" fn(*mut JSTracer, *mut c_void);
@@ -956,6 +981,29 @@ pub(crate) unsafe fn init_runtime(
         }
         let previous = SetGCSliceCallback(cx, Some(slice_callback));
         PREVIOUS_SLICE_CALLBACK.with(|p| p.set(previous));
+        if config.incremental && config.black_remark && config.finish_mark {
+            let installed = incremental_gc::set_finish_marking_tracer(
+                raw,
+                Some(finish_marking),
+                std::ptr::null_mut(),
+            );
+            FINISH_HOOK.with(|f| f.set(installed));
+            if config.log || !installed {
+                eprintln!(
+                    "[gc-sched] finish-marking remark {}{}",
+                    if installed {
+                        "on"
+                    } else {
+                        "off (SpiderMonkey without partii-finish-marking-tracer.patch): black remark before every slice"
+                    },
+                    if installed && config.remark_every_slice {
+                        ", black remark before every slice kept (PARTII_GC_REMARK_EVERY_SLICE=1)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
     }
 }
 
@@ -979,6 +1027,10 @@ fn sm_slices() -> bool {
 /// (or sweeping in slices: later sweep groups still mark). Outside any slice.
 fn black_remark_before_slice(cx: *mut RawJSContext) {
     if !config().black_remark {
+        return;
+    }
+    if FINISH_HOOK.with(Cell::get) && !config().remark_every_slice {
+        // The finish-marking remark covers the moved edges once, before each sweep group.
         return;
     }
     if cx.is_null() || !unsafe { js::jsapi::IsIncrementalGCInProgress(cx) } {
@@ -1032,6 +1084,43 @@ unsafe extern "C" fn black_remark_roots(trc: *mut JSTracer, data: *mut c_void) {
     }
 }
 
+/// SpiderMonkey's finish-marking tracer (Partii's patch, `JS_SetFinishMarkingTracer`): inside the
+/// GC, each time marking of a sweep group ends and before the group's weak marking and sweeping,
+/// with the marking tracer in black. Re-traces what the black remark did before every slice (Rust
+/// roots, JS stack roots, the Rust fields of every marked reflector); SpiderMonkey then marks
+/// whatever that reaches in the same slice. Skipped when no slice ended since the last one in this
+/// GC (no script ran, nothing moved): so once per GC unless script runs during sweep-group marking.
+unsafe extern "C" fn finish_marking(trc: *mut JSTracer, _: *mut c_void) {
+    if !IN_CYCLE.with(Cell::get) || trc.is_null() {
+        return;
+    }
+    if !FINISH_DIRTY.with(|d| d.replace(false)) && !config().remark_unyielded {
+        return;
+    }
+    let started = Instant::now();
+    unsafe { remark_roots(trc, std::ptr::null_mut()) };
+    if config().remark_stack {
+        unsafe { incremental_gc::trace_stack_roots(RAW_CX.with(Cell::get), trc) };
+    }
+    let (registered, traced) = unsafe { incremental_gc::remark(trc) };
+    let took = started.elapsed();
+    servo_base::frame_trace::record(
+        servo_base::frame_trace::Phase::GcRemark,
+        started,
+        started + took,
+    );
+    FINISH_REMARKS.with(|f| {
+        let (n, t, max, total) = f.get();
+        f.set((n + 1, t + traced, max.max(took), total + took));
+    });
+    if config().log {
+        eprintln!(
+            "[gc-sched] finish remark: {registered} reflectors, {traced} re-traced, {:.2} ms",
+            took.as_secs_f64() * 1000.
+        );
+    }
+}
+
 /// SpiderMonkey's slice-budget callback, for the slices it runs by itself (heap idle here): the
 /// black remark, then the budget (`millis` is JSGC_SLICE_TIME_BUDGET_MS; 0 means unlimited).
 unsafe extern "C" fn sm_slice_budget(_reason: GCReason, millis: i64) -> SliceBudget {
@@ -1066,6 +1155,9 @@ unsafe extern "C" fn gray_roots(
         }
         return true;
     }
+    if !config().gray_remark {
+        return true;
+    }
     unsafe { remark_roots(trc, std::ptr::null_mut()) };
     let (registered, traced) = unsafe { incremental_gc::remark(trc) };
     if config().log {
@@ -1088,6 +1180,7 @@ unsafe extern "C" fn slice_callback(
             incremental_gc::set_sweeping(false);
             SWEEP_STARTED.with(|s| s.set(false));
             YIELDED.with(|y| y.set(false));
+            FINISH_DIRTY.with(|d| d.set(false));
         },
         GCProgress::GC_SLICE_BEGIN => {
             // A slice of a GC already marking that had no remark: GC zeal's slices, for one, take
@@ -1109,6 +1202,7 @@ unsafe extern "C" fn slice_callback(
         GCProgress::GC_SLICE_END => {
             if !incremental_gc::gc_preparing() {
                 YIELDED.with(|y| y.set(true));
+                FINISH_DIRTY.with(|d| d.set(true));
             }
             if let Some(began) = SM_SLICE_BEGAN.with(Cell::take) {
                 let pause = began.elapsed();
@@ -1255,6 +1349,8 @@ fn finish_log(cx: &JSContext, state: &State, kind: Kind, gc: IncrementalGc, how:
     let now = Instant::now();
     let (sm_n, sm_max, sm_total) = SM_SLICES.with(|s| s.replace(Default::default()));
     let (br_n, br_edges, br_max, br_total) = BLACK_REMARKS.with(|b| b.replace(Default::default()));
+    let (fr_n, fr_traced, fr_max, fr_total) =
+        FINISH_REMARKS.with(|f| f.replace(Default::default()));
     state.last_pause.set(gc.max_slice.max(sm_max));
     state
         .major_number
@@ -1271,7 +1367,7 @@ fn finish_log(cx: &JSContext, state: &State, kind: Kind, gc: IncrementalGc, how:
             String::new()
         };
         eprintln!(
-            "[gc-sched] {} incremental GC{} {}: {} slices, max {:.2} ms, total {:.2} ms; SpiderMonkey's {} slices, max {:.2} ms, total {:.2} ms; black remark {}x, {} edges, max {:.2} ms, total {:.2} ms; over {} ms, {} -> {} KB{}{}",
+            "[gc-sched] {} incremental GC{} {}: {} slices, max {:.2} ms, total {:.2} ms; SpiderMonkey's {} slices, max {:.2} ms, total {:.2} ms; black remark {}x, {} edges, max {:.2} ms, total {:.2} ms; finish remark {}x, {} re-traced, max {:.2} ms, total {:.2} ms; over {} ms, {} -> {} KB{}{}",
             if kind == Kind::Worker {
                 "worker"
             } else {
@@ -1293,6 +1389,10 @@ fn finish_log(cx: &JSContext, state: &State, kind: Kind, gc: IncrementalGc, how:
             br_edges,
             br_max.as_secs_f64() * 1000.,
             br_total.as_secs_f64() * 1000.,
+            fr_n,
+            fr_traced,
+            fr_max.as_secs_f64() * 1000.,
+            fr_total.as_secs_f64() * 1000.,
             (now - gc.started).as_millis(),
             gc.before / 1024,
             after / 1024,
