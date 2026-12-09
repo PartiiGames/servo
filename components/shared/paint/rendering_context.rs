@@ -325,6 +325,77 @@ pub struct SoftwareRenderingContext {
 /// libwayland-client.so could not be loaded.") on an X11-only or headless machine: every exported game
 /// exited 101 there before its first frame. Without the library, skip Wayland: X11 when a display
 /// connects, else Mesa surfaceless, the two backends surfman's own fallback would reach next.
+/// Partii (SWGL plan, gl_connection tail diagnosis): `PARTII_BOOT_DIAG=1` prints, per start-up step, its wall time and
+/// how the thread spent it: on-CPU and run-queue wait (/proc/thread-self/schedstat), page faults and context switches
+/// (getrusage RUSAGE_THREAD); when a step takes over `PARTII_BOOT_DIAG_MS` (default 50) ms, also the runnable threads
+/// on the machine at its end (/proc/*/task/*/stat state R: pid, comm, cpu). Off (one env read) otherwise.
+pub mod boot_diag {
+    #[cfg(target_os = "linux")]
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PARTII_BOOT_DIAG").as_deref() == Ok("1"))
+    }
+    #[cfg(target_os = "linux")]
+    fn sched() -> (u64, u64) {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let mut it = s.split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0));
+        (it.next().unwrap_or(0), it.next().unwrap_or(0))
+    }
+    #[cfg(target_os = "linux")]
+    fn usage() -> libc::rusage {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        ru
+    }
+    #[cfg(target_os = "linux")]
+    fn runnable() -> String {
+        let mut out = Vec::new();
+        let me = std::process::id().to_string();
+        for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let pid = p.file_name().to_string_lossy().to_string();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            for t in std::fs::read_dir(p.path().join("task")).into_iter().flatten().flatten() {
+                let Ok(st) = std::fs::read_to_string(t.path().join("stat")) else { continue };
+                let (Some(l), Some(r)) = (st.find('('), st.rfind(')')) else { continue };
+                let rest: Vec<&str> = st[r + 2..].split_whitespace().collect();
+                if rest.first() == Some(&"R") {
+                    let cpu = rest.get(36).copied().unwrap_or("?");
+                    out.push(format!("{}{}:{}@{}", if pid == me { "self/" } else { "" }, pid, &st[l + 1..r], cpu));
+                }
+            }
+        }
+        out.join(",")
+    }
+    /// Runs `f`, and with PARTII_BOOT_DIAG=1 prints `partii-boot-diag: <what> ...` on stderr.
+    pub fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        if on() {
+            let (c0, w0) = sched();
+            let u0 = usage();
+            let t0 = std::time::Instant::now();
+            let r = f();
+            let wall = t0.elapsed().as_secs_f64() * 1e3;
+            let (c1, w1) = sched();
+            let u1 = usage();
+            let limit: f64 = std::env::var("PARTII_BOOT_DIAG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(50.0);
+            eprintln!(
+                "partii-boot-diag: {what} wall_ms={wall:.2} oncpu_ms={:.2} runq_ms={:.2} majflt={} minflt={} nvcsw={} nivcsw={}{}",
+                (c1 - c0) as f64 / 1e6,
+                (w1 - w0) as f64 / 1e6,
+                u1.ru_majflt - u0.ru_majflt,
+                u1.ru_minflt - u0.ru_minflt,
+                u1.ru_nvcsw - u0.ru_nvcsw,
+                u1.ru_nivcsw - u0.ru_nivcsw,
+                if wall > limit { format!(" runnable=[{}]", runnable()) } else { String::new() }
+            );
+            return r;
+        }
+        f()
+    }
+}
+
 pub fn new_surfman_connection() -> Result<Connection, Error> {
     #[cfg(all(
         unix,
@@ -336,19 +407,20 @@ pub fn new_surfman_connection() -> Result<Connection, Error> {
             target_env = "ohos"
         ))
     ))]
-    if !wayland_sys::client::is_lib_available() {
+    if !boot_diag::timed("wayland-check", wayland_sys::client::is_lib_available) {
         // stderr, not log: an embedder with no logger (partii-tauri-runtime, exported games) still says it once.
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             eprintln!("partii-surfman: libwayland-client not loadable; Wayland skipped (X11, else surfaceless)")
         });
         use surfman::multi::connection::Connection as Multi;
-        return match surfman::x11::connection::Connection::new() {
+        return match boot_diag::timed("x11", surfman::x11::connection::Connection::new) {
             Ok(x11) => Ok(Multi::Default(Multi::Alternate(x11))),
-            Err(_) => surfman::mesa_surfaceless::connection::Connection::new().map(Multi::Alternate),
+            Err(_) => boot_diag::timed("surfaceless", surfman::mesa_surfaceless::connection::Connection::new)
+                .map(Multi::Alternate),
         };
     }
-    Connection::new()
+    boot_diag::timed("multi", Connection::new)
 }
 
 impl SoftwareRenderingContext {
@@ -364,11 +436,12 @@ impl SoftwareRenderingContext {
         let _span = span(Phase::BootRenderingContext);
         let (connection, adapter) = {
             let _span = span(Phase::BootGlConnection);
-            let connection = new_surfman_connection()?;
-            let adapter = connection.create_software_adapter()?;
+            let connection = boot_diag::timed("connection", new_surfman_connection)?;
+            let adapter = boot_diag::timed("adapter", || connection.create_software_adapter())?;
             (connection, adapter)
         };
-        let surfman_rendering_info = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surfman_rendering_info =
+            boot_diag::timed("device+context", || SurfmanRenderingContext::new(&connection, &adapter, None))?;
 
         let _surface_span = span(Phase::BootGlSurface);
         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
