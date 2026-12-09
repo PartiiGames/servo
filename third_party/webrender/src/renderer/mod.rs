@@ -3754,6 +3754,10 @@ impl Renderer {
         }
     }
 
+    /// Partii (optb, 2026-12-09): the smallest GPU buffer texture height (rows are allocated in
+    /// eights), named so the generic base set (renderer/partii_precompile.rs) uses the same size.
+    pub(crate) const PARTII_GPU_BUFFER_MIN_HEIGHT: i32 = 8;
+
     fn update_gpu_buffer_texture<T: Texel>(
         device: &mut Device,
         buffer: &GpuBuffer<T>,
@@ -3772,7 +3776,7 @@ impl Renderer {
         }
 
         if dst_texture.is_none() {
-            let height = ((buffer.size.height + 7) & !7).max(8);
+            let height = ((buffer.size.height + 7) & !7).max(Self::PARTII_GPU_BUFFER_MIN_HEIGHT);
             assert!(height >= buffer.size.height);
             *dst_texture = Some(
                 device.create_texture(

@@ -264,7 +264,7 @@ impl<T> VertexDataTexture<T> {
                 MAX_VERTEX_TEXTURE_WIDTH as i32,
                 // Ensure height is at least two to work around
                 // https://bugs.chromium.org/p/angleproject/issues/detail?id=3039
-                needed_height.max(2),
+                needed_height.max(PARTII_VERTEX_TEXTURE_MIN_HEIGHT),
                 TextureFilter::Nearest,
                 None,
             );
@@ -312,7 +312,25 @@ pub struct VertexDataTextures {
     render_task_texture: VertexDataTexture<RenderTaskData>,
 }
 
+/// Partii (optb, 2026-12-09): the smallest height a vertex data texture is made with (the "at least
+/// two" above), named so the generic base set (renderer/partii_precompile.rs) keys these textures'
+/// sizes exactly as they are allocated here.
+pub(crate) const PARTII_VERTEX_TEXTURE_MIN_HEIGHT: i32 = 2;
+
 impl VertexDataTextures {
+    /// Partii (optb, 2026-12-09): the formats these textures are allocated with, as `new` sets them:
+    /// (transforms, render tasks, primitive headers F, primitive headers I). Read from a fresh set
+    /// rather than restated, so the generic base set follows any change here.
+    pub(crate) fn partii_formats() -> [api::ImageFormat; 4] {
+        let t = Self::new();
+        [
+            t.transforms_texture.format,
+            t.render_task_texture.format,
+            t.prim_header_f_texture.format,
+            t.prim_header_i_texture.format,
+        ]
+    }
+
     pub fn new() -> Self {
         VertexDataTextures {
             prim_header_f_texture: VertexDataTexture::new(api::ImageFormat::RGBAF32),

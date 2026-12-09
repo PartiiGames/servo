@@ -551,10 +551,21 @@ pub fn create_webrender_instance(
     // Partii (gaps-7): on a software GL, the seed's states this machine hasn't recorded and what the
     // start-up budget left are compiled on a background context, then replayed a few ms per frame
     // (renderer/partii_precompile.rs; PARTII_WR_PRECOMPILE=0 off).
+    //
+    // Partii (optb, 2026-12-09): with PARTII_WR_BASE=1 the thread compiles the generic base set G made
+    // from WebRender's own program table instead of the seed (seed off), then the recorded rest as
+    // before; on a hardware GL only with PARTII_WR_BASE_HW=1 too, link only (partii_precompile.rs).
+    let partii_software = is_software_gl_name(&device.get_capabilities().renderer_name);
+    let partii_base = crate::renderer::partii_precompile::base_mode(partii_software);
     let partii_precompile = match options.partii_precompile_context.take() {
-        Some(make_context) if is_software_gl_name(&device.get_capabilities().renderer_name) &&
+        Some(make_context) if (partii_software || partii_base.is_some()) &&
             crate::renderer::partii_precompile::enabled() => {
-            let mut entries = device.partii_warm_seed_new();
+            let mut entries = if partii_base.is_some() {
+                eprintln!("partii-wr-base: generic base set on ({partii_base:?}), corpus seed off");
+                Vec::new()
+            } else {
+                device.partii_warm_seed_new()
+            };
             entries.extend(partii_rest);
             let indexed_quads = if options.enable_instancing { None } else { NonZeroUsize::new(max_primitive_instance_count) };
             crate::renderer::partii_precompile::PartiiPrecompile::start(
@@ -570,6 +581,7 @@ pub fn create_webrender_instance(
                     allow_advanced_blend_equation: options.allow_advanced_blend_equation,
                     enable_dithering: options.enable_dithering,
                     indexed_quads,
+                    base: partii_base,
                 },
             )
         },

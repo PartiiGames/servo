@@ -302,11 +302,20 @@ impl Painter {
                 max_shared_surface_size,
                 // Partii (gaps-7): on a software GL, WebRender compiles shader variants on a
                 // background context of its own (webrender renderer/partii_precompile.rs).
-                partii_precompile_context: if software_gl {
-                    Some(Box::new(|| {
-                        let context = paint_api::rendering_context::SoftwareRenderingContext::new(
-                            PhysicalSize::new(64, 64),
-                        )
+                // Partii (optb, 2026-12-09): on a hardware GL too with PARTII_WR_BASE=1 and
+                // PARTII_WR_BASE_HW=1 (the generic base set's program link; default off until a
+                // real-GPU lane passes), on a headless context of the hardware adapter.
+                partii_precompile_context: if software_gl ||
+                    (std::env::var("PARTII_WR_BASE").as_deref() == Ok("1") &&
+                        std::env::var("PARTII_WR_BASE_HW").as_deref() == Ok("1"))
+                {
+                    Some(Box::new(move || {
+                        let size = PhysicalSize::new(64, 64);
+                        let context = if software_gl {
+                            paint_api::rendering_context::SoftwareRenderingContext::new(size)
+                        } else {
+                            paint_api::rendering_context::SoftwareRenderingContext::partii_new_hardware(size)
+                        }
                         .ok()?;
                         context.make_current().ok()?;
                         let gl = context.gleam_gl_api();

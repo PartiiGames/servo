@@ -46,7 +46,25 @@
 //! the first (cold) launch of the farm's play test exited 127 instead of 0 (gaps-7: brawlii-versus
 //! and classic-3d, runs 2026-11-16T0504Z / 0837Z, once the second pass made a cold compile 14-26 s).
 
-use crate::device::{Device, UploadMethod, WarmEntry, WarmScratch};
+//!
+//! Partii (optb, 2026-12-09): `PARTII_WR_BASE=1` compiles the generic base set G instead of the corpus
+//! seed (runtime harness/perf/wr-optb-gate.txt; an A/B switch until that gate passes, default off). G is
+//! made here at run time from WebRender's own program table (`Shaders::partii_base_programs`, the list
+//! `precache_all` enumerates) and one fixed expansion (device/partii_warm.rs `partii_base_entries`), so
+//! no game or recording is an input. The thread first runs WebRender's own FULL_COMPILE precache of every
+//! program, then draws G's states, then G's states again on a second program set (each program's states
+//! in reverse order: every state of G is then built both as a program's first variant and as a later one,
+//! the second pass's reason below, without states outside G), and only then the per-player recorded states
+//! as before. On a hardware GL it runs only with `PARTII_WR_BASE_HW=1` as well (default off: hardware
+//! ships only after a real-GPU pass, gate addition 1), and there it links the programs and draws nothing
+//! (a GPU builds its variants at link time). The end line `partii-wr-base: G <n> states (<p> programs),
+//! compiled in <ms> ms CPU <ms>` gives G's size and cost; CPU is this thread's own CPU time.
+
+use crate::device::{BaseUnit, Device, TextureFilter, UploadMethod, WarmEntry, WarmScratch};
+use crate::renderer::{ShaderPrecacheFlags, TextureSampler, MAX_VERTEX_TEXTURE_WIDTH};
+use crate::renderer::gpu_buffer::{GpuBufferBlockF, GpuBufferBlockI};
+use crate::device::{TextureSlot, Texel};
+use api::ImageFormat;
 use crate::renderer::{shade::Shaders, vertex};
 use crate::renderer::init::WebRenderOptions;
 use std::collections::VecDeque;
@@ -73,6 +91,30 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 
 pub(crate) fn enabled() -> bool {
     std::env::var("PARTII_WR_PRECOMPILE").as_deref() != Ok("0")
+}
+
+/// What the generic base set does on this GL (`None`: off, the seed as before).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BaseMode {
+    /// Software GL: precache every program, then draw G's states (each a shader variant there).
+    States,
+    /// Hardware GL (`PARTII_WR_BASE_HW=1`): precache (link) every program only.
+    LinkOnly,
+}
+
+/// Partii (optb, 2026-12-09): `PARTII_WR_BASE=1` on a software GL; on a hardware GL also
+/// `PARTII_WR_BASE_HW=1`. Default off on both.
+pub(crate) fn base_mode(software_gl: bool) -> Option<BaseMode> {
+    if std::env::var("PARTII_WR_BASE").as_deref() != Ok("1") {
+        return None;
+    }
+    if software_gl {
+        Some(BaseMode::States)
+    } else if std::env::var("PARTII_WR_BASE_HW").as_deref() == Ok("1") {
+        Some(BaseMode::LinkOnly)
+    } else {
+        None
+    }
 }
 
 fn deferred() -> bool {
@@ -149,6 +191,8 @@ pub(crate) struct PrecompileConfig {
     pub allow_advanced_blend_equation: bool,
     pub enable_dithering: bool,
     pub indexed_quads: Option<NonZeroUsize>,
+    /// Partii (optb): the generic base set before `entries` (None: off).
+    pub base: Option<BaseMode>,
 }
 
 /// The renderer's side: the states to replay once the background thread is done.
@@ -186,7 +230,7 @@ impl PartiiPrecompile {
         make_context: PartiiPrecompileContext,
         config: PrecompileConfig,
     ) -> Option<Self> {
-        if entries.is_empty() {
+        if entries.is_empty() && config.base.is_none() {
             return None;
         }
         let state = Arc::new(AtomicU8::new(RUNNING));
@@ -436,6 +480,9 @@ fn compile(
     };
     let vaos = vertex::RendererVAOs::new(&mut device, config.indexed_quads);
     let mut scratch = WarmScratch::default();
+    if let Some(mode) = config.base {
+        base_set(&mut device, &mut shaders, gl_type, &options, mode, &vaos, &mut scratch, stop);
+    }
     let mut drawn = 0;
     for entry in &entries {
         if stop.load(Ordering::Acquire) {
@@ -520,4 +567,181 @@ fn second_pass(
         firsts.len(),
         t0.elapsed().as_secs_f64() * 1000.0,
     )
+}
+
+
+/// Partii (optb, 2026-12-09): G's sampler set, the same for every program (the gate's generator rule):
+/// WebRender's internal data textures at the formats and smallest sizes it allocates them with (vertex
+/// data textures: transforms, render tasks, primitive headers F/I, MAX_VERTEX_TEXTURE_WIDTH wide and at
+/// least PARTII_VERTEX_TEXTURE_MIN_HEIGHT rows; GPU buffers F/I, as wide and at least
+/// PARTII_GPU_BUFFER_MIN_HEIGHT rows; the dither matrix, 8x8 R8, which the renderer binds with every
+/// instanced batch when dithering is on; all nearest), and the clip mask as R8 linear power-of-two.
+/// Formats come from the allocating code (VertexDataTextures::partii_formats, Texel::image_format), not
+/// from any recording.
+fn base_units(dithering: bool) -> Vec<BaseUnit> {
+    let slot = |s: TextureSampler| -> usize { let t: TextureSlot = s.into(); t.0 };
+    let w = MAX_VERTEX_TEXTURE_WIDTH as i32;
+    let vh = vertex::PARTII_VERTEX_TEXTURE_MIN_HEIGHT;
+    let gh = crate::renderer::Renderer::PARTII_GPU_BUFFER_MIN_HEIGHT;
+    let [transforms, render_tasks, headers_f, headers_i] = vertex::VertexDataTextures::partii_formats();
+    let mut units = vec![
+        BaseUnit::sized(slot(TextureSampler::TransformPalette), transforms, w, vh, TextureFilter::Nearest),
+        BaseUnit::sized(slot(TextureSampler::RenderTasks), render_tasks, w, vh, TextureFilter::Nearest),
+        BaseUnit::sized(slot(TextureSampler::PrimitiveHeadersF), headers_f, w, vh, TextureFilter::Nearest),
+        BaseUnit::sized(slot(TextureSampler::PrimitiveHeadersI), headers_i, w, vh, TextureFilter::Nearest),
+        BaseUnit::sized(slot(TextureSampler::GpuBufferF), GpuBufferBlockF::image_format(), w, gh, TextureFilter::Nearest),
+        BaseUnit::sized(slot(TextureSampler::GpuBufferI), GpuBufferBlockI::image_format(), w, gh, TextureFilter::Nearest),
+        BaseUnit {
+            unit: slot(TextureSampler::ClipMask),
+            format: ImageFormat::R8,
+            pot_w: true,
+            pot_h: true,
+            filter: TextureFilter::Linear,
+        },
+    ];
+    if dithering {
+        // renderer/init.rs: the dither matrix, made only with dithering on.
+        units.push(BaseUnit::sized(slot(TextureSampler::Dither), ImageFormat::R8, 8, 8, TextureFilter::Nearest));
+    }
+    units.sort_by_key(|u| u.unit);
+    units
+}
+
+/// G's two colour sources on unit 0: RGBA8 linear, power-of-two and not (the llvmpipe key holds both
+/// flags; texture-cache pages are power-of-two, render-task and picture outputs follow content sizes).
+fn base_color0() -> Vec<BaseUnit> {
+    let slot: TextureSlot = TextureSampler::Color0.into();
+    [true, false]
+        .iter()
+        .map(|&pot| BaseUnit {
+            unit: slot.0,
+            format: ImageFormat::RGBA8,
+            pot_w: pot,
+            pot_h: pot,
+            filter: TextureFilter::Linear,
+        })
+        .collect()
+}
+
+/// This thread's CPU time in ms (Linux and macOS, 64-bit; None elsewhere).
+fn thread_cpu_ms() -> Option<f64> {
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+        }
+        #[cfg(target_os = "linux")]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        #[cfg(target_os = "macos")]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+        let mut t = Timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0 {
+            return Some(t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6);
+        }
+    }
+    None
+}
+
+/// Partii (optb, 2026-12-09): the generic base set on the background context: WebRender's own
+/// FULL_COMPILE precache of every program, then (software GL) G's states, then G's states again on a
+/// second program set, each program's in reverse order. Ends with the `partii-wr-base:` line.
+fn base_set(
+    device: &mut Device,
+    shaders: &mut Shaders,
+    gl_type: gleam::gl::GlType,
+    options: &WebRenderOptions,
+    mode: BaseMode,
+    vaos: &vertex::RendererVAOs,
+    scratch: &mut WarmScratch,
+    stop: &AtomicBool,
+) {
+    let t0 = Instant::now();
+    let c0 = thread_cpu_ms();
+    let programs = shaders.partii_base_programs();
+    let entries = match mode {
+        BaseMode::States => device.partii_base_entries(&programs, &base_color0(), &base_units(options.enable_dithering)),
+        BaseMode::LinkOnly => Vec::new(),
+    };
+    // The precache draw: every program linked through WebRender's own path.
+    let mut pending = shaders.precache_all(ShaderPrecacheFlags::FULL_COMPILE);
+    let mut linked = 0;
+    let mut failed = 0;
+    while !stop.load(Ordering::Acquire) {
+        match shaders.resume_precache(device, &mut pending) {
+            Ok(true) => linked += 1,
+            Ok(false) => break,
+            // One program failed: it is popped already, go on with the rest.
+            Err(e) => {
+                failed += 1;
+                eprintln!("partii-wr-base: a program failed to build: {e:?}");
+            },
+        }
+    }
+    let mut drawn = 0;
+    for e in &entries {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(kind) = shaders.partii_bind(&e.program, device) {
+            device.partii_warm_draw(e, &vaos[kind], scratch);
+            drawn += 1;
+        }
+    }
+    // The second pass (see `second_pass`): on fresh program objects, each program's G states in
+    // reverse order, so the state first drawn above is now also built as a later variant and the
+    // later one as a first variant.
+    let mut drawn2 = 0;
+    if !entries.is_empty() &&
+        !stop.load(Ordering::Acquire) &&
+        std::env::var("PARTII_WR_PRECOMPILE_SECOND").as_deref() != Ok("0")
+    {
+        match Shaders::new(device, gl_type, options) {
+            Ok(mut second) => {
+                let mut i = 0;
+                while i < entries.len() && !stop.load(Ordering::Acquire) {
+                    let mut j = i;
+                    while j < entries.len() && entries[j].program == entries[i].program {
+                        j += 1;
+                    }
+                    for e in entries[i .. j].iter().rev() {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(kind) = second.partii_bind(&e.program, device) {
+                            device.partii_warm_draw(e, &vaos[kind], scratch);
+                            drawn2 += 1;
+                        }
+                    }
+                    i = j;
+                }
+                second.deinit(device);
+            },
+            Err(e) => eprintln!("partii-wr-base: second program set failed: {e:?}"),
+        }
+    }
+    let cpu = match (c0, thread_cpu_ms()) {
+        (Some(a), Some(b)) => format!("{:.0}", b - a),
+        _ => "n/a".to_owned(),
+    };
+    let mut note = String::new();
+    if mode == BaseMode::LinkOnly {
+        note.push_str("; hardware GL: link only");
+    }
+    if stop.load(Ordering::Acquire) || failed > 0 || drawn < entries.len() {
+        note.push_str(&format!(
+            "; incomplete: {linked} linked, {failed} failed, {drawn} drawn, {drawn2} second{}",
+            if stop.load(Ordering::Acquire) { ", stopped" } else { "" }
+        ));
+    }
+    eprintln!(
+        "partii-wr-base: G {} states ({} programs), compiled in {:.0} ms CPU {cpu} ms{note}",
+        entries.len(),
+        programs.len(),
+        t0.elapsed().as_secs_f64() * 1000.0,
+    );
 }

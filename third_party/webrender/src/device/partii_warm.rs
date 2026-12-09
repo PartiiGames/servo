@@ -659,3 +659,147 @@ impl WarmScratch {
         FBOId(fbo)
     }
 }
+
+// Partii (optb, 2026-12-09): the generic base set G (runtime harness/perf/wr-optb-gate.txt, "Generator
+// rule"). The corpus seed above is a list of states the farm's games drew; G must not depend on any game,
+// so it is made at run time from WebRender's own program table (the list `Shaders::precache_all`
+// enumerates) crossed with one fixed expansion: each program's target from the kind of its pass, its
+// blend/depth from its pass, and the same sampler set for every program, with the colour source on unit 0
+// once as a power-of-two and once as a non-power-of-two texture (at most two states per program). Nobody
+// picks, edits or trims the result (gate condition b); a change of rule is a new gate version.
+
+/// One program of G: its full name (as the device and the recorder name it), base name and features.
+pub(crate) struct BaseProgram {
+    pub(crate) full_name: String,
+    pub(crate) name: &'static str,
+    pub(crate) features: Vec<&'static str>,
+}
+
+/// One texture unit of G's sampler set.
+#[derive(Clone, Copy)]
+pub(crate) struct BaseUnit {
+    pub(crate) unit: usize,
+    pub(crate) format: ImageFormat,
+    pub(crate) pot_w: bool,
+    pub(crate) pot_h: bool,
+    pub(crate) filter: TextureFilter,
+}
+
+impl BaseUnit {
+    /// A unit holding a texture of WebRender's own at the size it allocates it.
+    pub(crate) fn sized(unit: usize, format: ImageFormat, w: i32, h: i32, filter: TextureFilter) -> Self {
+        BaseUnit { unit, format, pot_w: is_pot(w), pot_h: is_pot(h), filter }
+    }
+
+    fn state(&self) -> UnitState {
+        let (min, mag) = Device::partii_filter_enums(self.filter);
+        UnitState {
+            unit: self.unit,
+            // WebRender's internal textures and its texture-cache colour sources are 2D textures.
+            target: gl::TEXTURE_2D,
+            format: Some(self.format),
+            pot_w: self.pot_w,
+            pot_h: self.pot_h,
+            min_filter: min as gl::GLint,
+            mag_filter: mag as gl::GLint,
+            // The identity swizzle: what the recorder reads for a texture WebRender bound without one.
+            swizzle: [gl::RED as gl::GLint, gl::GREEN as gl::GLint, gl::BLUE as gl::GLint, gl::ALPHA as gl::GLint],
+        }
+    }
+}
+
+/// The target of a program's pass, by the rule: composite_* draw to the default framebuffer; cs_clip_*
+/// and alpha-target cs_* to an R8 target (no depth: WebRender's alpha targets have none); every other
+/// cs_*, brush_* and ps_* program to an RGBA8 picture target, which WebRender allocates with depth
+/// (picture_textures.rs: RGBA8, has_depth: true).
+fn base_target(p: &BaseProgram) -> Option<(ImageFormat, bool)> {
+    if p.name.starts_with("composite") {
+        None
+    } else if p.name.starts_with("cs_clip") || (p.name.starts_with("cs_") && p.features.contains(&"ALPHA_TARGET")) {
+        Some((ImageFormat::R8, false))
+    } else {
+        Some((ImageFormat::RGBA8, true))
+    }
+}
+
+/// Whether a program belongs to the alpha pass: WebRender marks the programs it selects for alpha
+/// batches with the ALPHA_PASS feature (shade.rs BrushShader / TextShader, picked by the batch's blend
+/// mode and BatchFeatures::ALPHA_PASS). Every other program is drawn by the rule's opaque default.
+fn base_alpha_pass(p: &BaseProgram) -> bool {
+    p.features.contains(&"ALPHA_PASS")
+}
+
+impl Device {
+    /// The raw blend/depth/colour-mask state of a pass, set through WebRender's own calls (as
+    /// draw_alpha_batch_container sets them) and read back by the recorder's `partii_raw_state`, so G's
+    /// keys are byte-for-byte what the recorder writes for the same draws. Opaque pass: blending off,
+    /// depth LessEqual with writes; alpha pass: premultiplied alpha, depth test kept, writes off (the
+    /// renderer's state after its opaque batches). A target without depth: depth test and writes off
+    /// (draw_frame turns depth writes off before the targets are drawn).
+    fn partii_pass_state(&mut self, alpha: bool, depth: bool) -> ([gl::GLint; 10], [bool; 4]) {
+        if alpha {
+            self.set_blend(true);
+            self.set_blend_mode_premultiplied_alpha();
+        } else {
+            self.set_blend(false);
+        }
+        if depth {
+            self.enable_depth(DepthFunction::LessEqual);
+            if alpha {
+                self.disable_depth_write();
+            } else {
+                self.enable_depth_write();
+            }
+        } else {
+            self.disable_depth();
+            self.disable_depth_write();
+        }
+        self.enable_color_write();
+        let state = self.partii_raw_state();
+        self.set_blend(false);
+        self.disable_depth();
+        self.gl.depth_mask(true);
+        state
+    }
+
+    /// Partii (optb, 2026-12-09): G's states: for every program in `programs` (in that order), one
+    /// state per unit-0 variant in `color0`, each with the fixed `units`. Deterministic, deduplicated.
+    pub(crate) fn partii_base_entries(
+        &mut self,
+        programs: &[BaseProgram],
+        color0: &[BaseUnit],
+        units: &[BaseUnit],
+    ) -> Vec<WarmEntry> {
+        let mut states: FastHashMap<(bool, bool), ([gl::GLint; 10], [bool; 4])> = FastHashMap::default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in programs {
+            let target = base_target(p);
+            let key = (base_alpha_pass(p), target.map_or(false, |t| t.1));
+            let (state, color_mask) = match states.get(&key) {
+                Some(s) => *s,
+                None => {
+                    let s = self.partii_pass_state(key.0, key.1);
+                    states.insert(key, s);
+                    s
+                },
+            };
+            for c in color0 {
+                let mut all: Vec<BaseUnit> = units.iter().filter(|u| u.unit != c.unit).copied().collect();
+                all.push(*c);
+                all.sort_by_key(|u| u.unit);
+                let e = WarmEntry {
+                    program: p.full_name.clone(),
+                    target,
+                    state,
+                    color_mask,
+                    units: all.iter().map(BaseUnit::state).collect(),
+                };
+                if seen.insert(e.to_line()) {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+}

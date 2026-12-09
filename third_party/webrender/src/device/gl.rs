@@ -42,7 +42,7 @@ use malloc_size_of::MallocSizeOfOps;
 // Partii (gaps-6): draw-state warm-up for software GL (PARTII_WR_WARMUP).
 #[path = "partii_warm.rs"]
 mod partii_warm;
-pub(crate) use self::partii_warm::{WarmEntry, WarmScratch};
+pub(crate) use self::partii_warm::{BaseProgram, BaseUnit, WarmEntry, WarmScratch};
 
 /// Sequence number for frames, as tracked by the device layer.
 #[derive(Debug, Copy, Clone, PartialEq, Ord, Eq, PartialOrd)]
@@ -2799,7 +2799,9 @@ impl Device {
         texture
     }
 
-    fn set_texture_parameters(&mut self, target: gl::GLuint, filter: TextureFilter) {
+    /// Partii (optb, 2026-12-09): the GL (min, mag) filters WebRender sets for `filter`, shared with
+    /// the generic base set (partii_warm.rs), which must key textures exactly as they are made here.
+    pub(crate) fn partii_filter_enums(filter: TextureFilter) -> (gl::GLenum, gl::GLenum) {
         let mag_filter = match filter {
             TextureFilter::Nearest => gl::NEAREST,
             TextureFilter::Linear | TextureFilter::Trilinear => gl::LINEAR,
@@ -2810,6 +2812,11 @@ impl Device {
             TextureFilter::Linear => gl::LINEAR,
             TextureFilter::Trilinear => gl::LINEAR_MIPMAP_LINEAR,
         };
+        (min_filter, mag_filter)
+    }
+
+    fn set_texture_parameters(&mut self, target: gl::GLuint, filter: TextureFilter) {
+        let (min_filter, mag_filter) = Self::partii_filter_enums(filter);
 
         self.gl
             .tex_parameter_i(target, gl::TEXTURE_MAG_FILTER, mag_filter as gl::GLint);

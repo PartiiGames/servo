@@ -319,6 +319,17 @@ pub fn new_surfman_connection() -> Result<Connection, Error> {
 
 impl SoftwareRenderingContext {
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        Self::partii_new_with_adapter(size, true)
+    }
+
+    /// Partii (optb, 2026-12-09): the same headless context on the hardware adapter, for WebRender's
+    /// background program build on a hardware GL (PARTII_WR_BASE_HW=1, webrender
+    /// renderer/partii_precompile.rs). Only its GL is used; nothing is presented.
+    pub fn partii_new_hardware(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        Self::partii_new_with_adapter(size, false)
+    }
+
+    fn partii_new_with_adapter(size: PhysicalSize<u32>, software: bool) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
             log::error!(
                 "Unable to create SoftwareRenderingContext with size under 1x1 ({size:?} provided)"
@@ -327,7 +338,11 @@ impl SoftwareRenderingContext {
         }
 
         let connection = new_surfman_connection()?;
-        let adapter = connection.create_software_adapter()?;
+        let adapter = if software {
+            connection.create_software_adapter()?
+        } else {
+            connection.create_adapter()?
+        };
         let surfman_rendering_info = SurfmanRenderingContext::new(&connection, &adapter, None)?;
 
         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
