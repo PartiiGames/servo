@@ -81,6 +81,10 @@ pub(crate) struct Painter {
     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
     pub(crate) rendering_context: Rc<dyn RenderingContext>,
 
+    /// Partii (SWGL): the embedder's [`RenderingContext`] this painter was registered with. It is
+    /// `rendering_context` itself, unless SWGL wraps it (paint_api `swgl`).
+    pub(crate) embedder_rendering_context: Rc<dyn RenderingContext>,
+
     /// The ID of this painter.
     pub(crate) painter_id: PainterId,
 
@@ -162,6 +166,12 @@ impl Drop for Painter {
 
 impl Painter {
     pub(crate) fn new(rendering_context: Rc<dyn RenderingContext>, paint: &Paint) -> Self {
+        let embedder_rendering_context = rendering_context.clone();
+        // Partii (SWGL plan, runtime harness/perf/swgl-plan.txt): on a software system GL, WebRender may draw
+        // with SWGL instead (paint_api swgl.rs: the selection rule, the present, the fallback). Linux only.
+        #[cfg(target_os = "linux")]
+        let (rendering_context, swgl_context) =
+            paint_api::swgl::select_for_webrender(rendering_context);
         let webrender_gl = rendering_context.gleam_gl_api();
 
         // Make sure the gl context is made current.
@@ -216,6 +226,24 @@ impl Painter {
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
         let gl_renderer = webrender_gl.get_string(RENDERER);
+        // Partii (SWGL): no SWGL in this build (macOS, iOS, Windows, Android); say so, and refuse PARTII_SWGL=1.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let env = std::env::var("PARTII_SWGL").ok();
+            if env.as_deref().map(str::trim) == Some("1") {
+                eprintln!(
+                    "partii-swgl: refused (PARTII_SWGL=1): SWGL is not built for this target; the system GL is used"
+                );
+            }
+            eprintln!(
+                "partii-swgl: off ({})",
+                if paint_api::swgl::is_software_renderer(&gl_renderer) {
+                    "not built for this target"
+                } else {
+                    "hardware"
+                }
+            );
+        }
         // Partii (frame-attr): WebRender's phases in the frame trace, and the real GL renderer
         // (pages see a masked one), which tells a GPU node from llvmpipe.
         if servo_base::frame_trace::enabled() {
@@ -300,6 +328,16 @@ impl Painter {
                     Some(webrender_api::units::DeviceIntSize::new(w.parse().ok()?, h.parse().ok()?))
                 }),
                 max_shared_surface_size,
+                // Partii (SWGL): WebRender's software compositor over SWGL (its composite thread composites
+                // tiles while the render thread rasterises); PARTII_SWGL_COMPOSITOR=draw keeps WebRender's
+                // own tile drawing (for A/B).
+                #[cfg(target_os = "linux")]
+                compositor_config: match swgl_context {
+                    Some(swgl) if std::env::var("PARTII_SWGL_COMPOSITOR").as_deref() != Ok("draw") => {
+                        crate::swgl_compositor::compositor_config(swgl)
+                    },
+                    _ => webrender::CompositorConfig::default(),
+                },
                 // Partii (gaps-7): on a software GL, WebRender compiles shader variants on a
                 // background context of its own (webrender renderer/partii_precompile.rs).
                 partii_precompile_context: if software_gl {
@@ -331,6 +369,7 @@ impl Painter {
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 
         let painter = Painter {
+            embedder_rendering_context,
             painter_id,
             embedder_to_constellation_sender,
             webview_renderers: Default::default(),

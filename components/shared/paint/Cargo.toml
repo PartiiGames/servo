@@ -52,5 +52,14 @@ webrender_api = { workspace = true }
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "emscripten", target_env = "ohos"))))'.dependencies]
 wayland-sys = { version = "0.31", features = ["client", "dlopen"] }
 
+# Partii: SWGL instead of llvmpipe for WebRender (swgl.rs; SWGL plan, runtime harness/perf/swgl-plan.txt). Linux
+# targets only: macOS and iOS never build SWGL.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+memmap2 = { workspace = true }
+swgl = { workspace = true }
+wayland-client = { workspace = true }
+x11-dl = { workspace = true }
+
 [lints]
 workspace = true

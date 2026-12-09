@@ -24,6 +24,7 @@ use webrender_api::{DocumentId, FontInstancePlatformOptions, FontVariation};
 
 pub mod display_list;
 pub mod rendering_context;
+pub mod swgl;
 pub mod viewport_description;
 
 use std::sync::{Arc, Mutex};

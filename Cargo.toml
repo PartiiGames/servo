@@ -276,11 +276,15 @@ uuid = { version = "1.23.3", features = ["v4", "v5"] }
 vello = "0.10"
 vello_cpu = { version = "0.2.0", features = ["multithreading"] }
 warp = "0.4.2"
+# Partii: SWGL's present on Wayland (components/shared/paint/swgl.rs; the same crate winit uses, loaded at run time).
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 web_atoms = "0.3.0"
 webdriver = "0.54.0"
 webpki-roots = "1.0"
 webrender = { version = "0.70", features = ["serde"] }
 webrender_api = "0.70"
+# Partii: WebRender's software GL, vendored (third_party/swgl, third_party/PARTII.md); Linux targets only.
+swgl = { path = "third_party/swgl" }
 wgpu-core = "30"
 wgpu-types = "30"
 winapi = "0.3"
@@ -288,6 +292,8 @@ windows-sys = "0.61"
 winit = "0.30.13"
 winresource = "0.1"
 wio = "0.2"
+# Partii: SWGL's present on X11 (components/shared/paint/swgl.rs; the crate winit uses, libX11/libXext loaded at run time).
+x11-dl = "2.21"
 wr_malloc_size_of = "0.2.2"
 x-wing = { version = "0.1.0", features = ["zeroize"] }
 x25519-dalek = { version = "3.0", features = ["getrandom", "static_secrets", "zeroize"] }

@@ -74,9 +74,11 @@ impl WebGLExternalImages {
             return Some(());
         }
 
-        if let Some((locked_front_buffer, ..)) = self.locked_front_buffers.remove(&id) &&
-            let Some(locked_front_buffer) =
-                self.rendering_context.destroy_texture(locked_front_buffer)
+        // Partii (SWGL): release_texture gets the texture too (SWGL frees its readback buffer).
+        if let Some((locked_front_buffer, gl_texture, ..)) = self.locked_front_buffers.remove(&id) &&
+            let Some(locked_front_buffer) = self
+                .rendering_context
+                .release_texture(locked_front_buffer, gl_texture)
         {
             self.swap_chains
                 .get(id)

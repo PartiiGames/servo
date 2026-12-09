@@ -58,5 +58,11 @@ webxr = { workspace = true, optional = true }
 webxr-api = { workspace = true, optional = true }
 wr_malloc_size_of = { workspace = true }
 
+# Partii: WebRender's software compositor with SWGL when SWGL replaces llvmpipe (painter.rs, paint_api swgl.rs).
+# Linux targets only: macOS and iOS never build SWGL.
+[target.'cfg(target_os = "linux")'.dependencies]
+swgl = { workspace = true }
+webrender = { workspace = true, features = ["sw_compositor"] }
+
 [dev-dependencies]
 surfman = { workspace = true }

@@ -260,7 +260,7 @@ impl Paint {
     ) -> PainterId {
         if let Some(painter_id) = self.painters.iter().find_map(|painter| {
             let painter = painter.borrow();
-            if Rc::ptr_eq(&painter.rendering_context, &rendering_context) {
+            if Rc::ptr_eq(&painter.embedder_rendering_context, &rendering_context) {
                 Some(painter.painter_id)
             } else {
                 None

@@ -84,6 +84,16 @@ pub trait RenderingContext {
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         None
     }
+    /// Partii: where SWGL would present this context's frames (`crate::swgl`). `Unsupported` (the default)
+    /// keeps WebRender on this context's own GL.
+    fn swgl_target(&self) -> crate::swgl::SwglTarget {
+        crate::swgl::SwglTarget::Unsupported
+    }
+    /// Partii: releases a texture made by [`RenderingContext::create_texture`], given the texture it returned
+    /// (SWGL frees the texture's readback buffer). Defaults to [`RenderingContext::destroy_texture`].
+    fn release_texture(&self, surface_texture: SurfaceTexture, _texture: u32) -> Option<Surface> {
+        self.destroy_texture(surface_texture)
+    }
 }
 
 /// A rendering context that uses the Surfman library to create and manage
@@ -421,6 +431,10 @@ impl RenderingContext for SoftwareRenderingContext {
     fn connection(&self) -> Option<Connection> {
         self.surfman_rendering_info.connection()
     }
+
+    fn swgl_target(&self) -> crate::swgl::SwglTarget {
+        crate::swgl::SwglTarget::Offscreen
+    }
 }
 
 /// A [`RenderingContext`] that uses the `surfman` library to render to a
@@ -435,6 +449,28 @@ pub struct WindowRenderingContext {
     /// The inner size of the window in physical pixels which excludes OS decorations.
     size: Cell<PhysicalSize<u32>>,
     surfman_context: SurfmanRenderingContext,
+    /// Partii: the window for SWGL's present (`crate::swgl`).
+    swgl_target: Cell<crate::swgl::SwglTarget>,
+}
+
+/// Partii: the SWGL present target of a raw window (X11 window id, or Wayland display and surface).
+fn swgl_target_of(display: &DisplayHandle, window: &WindowHandle) -> crate::swgl::SwglTarget {
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+
+    use crate::swgl::SwglTarget;
+    match (display.as_raw(), window.as_raw()) {
+        (_, RawWindowHandle::Xlib(window)) => SwglTarget::X11 {
+            window: window.window as u64,
+        },
+        (_, RawWindowHandle::Xcb(window)) => SwglTarget::X11 {
+            window: window.window.get() as u64,
+        },
+        (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => SwglTarget::Wayland {
+            display: display.display,
+            surface: window.surface,
+        },
+        _ => SwglTarget::Unsupported,
+    }
 }
 
 impl WindowRenderingContext {
@@ -473,6 +509,7 @@ impl WindowRenderingContext {
             return Err(Error::Failed);
         }
 
+        let swgl_target = swgl_target_of(&display_handle, &window_handle);
         let connection = Connection::from_display_handle(display_handle)?;
         let adapter = connection.create_adapter()?;
         let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
@@ -491,6 +528,7 @@ impl WindowRenderingContext {
         Ok(Self {
             size: Cell::new(size),
             surfman_context,
+            swgl_target: Cell::new(swgl_target),
         })
     }
 
@@ -522,6 +560,24 @@ impl WindowRenderingContext {
         window_handle: WindowHandle,
         size: PhysicalSize<u32>,
     ) -> Result<(), Error> {
+        {
+            use raw_window_handle::RawWindowHandle;
+
+            use crate::swgl::SwglTarget;
+            self.swgl_target.set(match (window_handle.as_raw(), self.swgl_target.get()) {
+                (RawWindowHandle::Xlib(window), _) => SwglTarget::X11 {
+                    window: window.window as u64,
+                },
+                (RawWindowHandle::Xcb(window), _) => SwglTarget::X11 {
+                    window: window.window.get() as u64,
+                },
+                (RawWindowHandle::Wayland(window), SwglTarget::Wayland { display, .. }) => SwglTarget::Wayland {
+                    display,
+                    surface: window.surface,
+                },
+                _ => SwglTarget::Unsupported,
+            });
+        }
         let device = self.surfman_context.device.borrow_mut();
         let mut context = self.surfman_context.context.borrow_mut();
 
@@ -614,6 +670,10 @@ impl RenderingContext for WindowRenderingContext {
 
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         self.surfman_context.refresh_driver()
+    }
+
+    fn swgl_target(&self) -> crate::swgl::SwglTarget {
+        self.swgl_target.get()
     }
 }
 
