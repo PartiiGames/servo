@@ -342,6 +342,7 @@ pub mod boot_diag {
         (it.next().unwrap_or(0), it.next().unwrap_or(0))
     }
     #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
     fn usage() -> libc::rusage {
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
         unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
