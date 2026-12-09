@@ -476,9 +476,10 @@ impl Player for NativePlayer {
     fn set_input_size(&self, size: u64) -> Result<(), PlayerError> {
         *self.input_size.lock().unwrap() = Some(size);
         if move_bytes() && !*self.opened.lock().unwrap() {
-            // Fetch straight into an exact-size buffer (no doubling slack); capped so a bogus length can't reserve much.
+            // Content-Length is untrusted: reserve at most 16 MB up front (many elements or a lying server can't commit
+            // more), grow normally past that; open_if_complete shrinks to fit before the hand-off.
             let mut data = self.data.lock().unwrap();
-            let want = (size as usize).min(256 << 20).saturating_sub(data.len());
+            let want = (size as usize).min(16 << 20).saturating_sub(data.len());
             data.reserve_exact(want);
         }
         self.open_if_complete(false);
