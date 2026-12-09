@@ -312,7 +312,10 @@ fn config() -> &'static Config {
             Ok("1")
         ),
         gray_remark: !matches!(std::env::var("PARTII_GC_GRAY_REMARK").as_deref(), Ok("0")),
-        expose_barrier: !matches!(std::env::var("PARTII_GC_EXPOSE_BARRIER").as_deref(), Ok("0")),
+        expose_barrier: !matches!(
+            std::env::var("PARTII_GC_EXPOSE_BARRIER").as_deref(),
+            Ok("0")
+        ),
     })
 }
 
