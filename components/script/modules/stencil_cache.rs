@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::Arc;
 
 use js::jsapi::{
     CollectDelazificationsResult, DelazificationOption, EagerBaselineOption, InstantiateOptions,
@@ -33,7 +34,8 @@ struct Entry {
     url: String,
     line: u32,
     intro: Option<&'static CStr>,
-    source: Box<str>,
+    /// Shared with the disk tier's verify and encoder (one copy of the text per compile, as before).
+    source: Arc<str>,
     stencil: *mut Stencil,
 }
 
@@ -125,77 +127,68 @@ pub(crate) unsafe fn compile_module(
         Some(s)
     });
     let (stencil, fresh) = match cached {
-        Some(s) => (s, false),
+        Some(s) => (s, None),
         None => {
-            // Partii (startup cut 2): the on-disk tier (stencil_disk.rs), then the source. With
-            // PARTII_STENCIL_DEBUG=1 a "lookup" line gives this module's key time (folders, build id, the sha256 over
-            // the source) and read time, both on this script thread before the module runs.
-            let t_key = std::time::Instant::now();
+            // The in-memory entry's copy of the source, made here instead of after the compile: the disk tier's
+            // verifier and encoder share it, so the disk tier adds no copy of the text on this thread.
+            let text: Arc<str> = Arc::from(source);
+            // Partii (startup cut 2, gate v6): the on-disk tier (stencil_disk.rs), then the source. A first launch
+            // (no entry in the cache folders) skips the lookup: no key, no read on this thread. Otherwise a cheap key
+            // (length + prefix) and a read; a hit is decoded while the full source is verified on another thread, and
+            // used only once that verify succeeds.
             let disk = if super::stencil_disk::cacheable_url(url) {
                 super::stencil_disk::folders()
             } else {
                 Vec::new()
             };
-            let disk_key = (!disk.is_empty())
+            let build_id = (!disk.is_empty())
                 .then(script_bindings::stencil_transcode::build_id)
-                .filter(|id| !id.is_empty())
-                .map(|id| {
-                    let k = super::stencil_disk::key(
-                        &id,
-                        url,
-                        line,
-                        intro.and_then(|c| c.to_str().ok()),
-                        source,
-                    );
-                    (id, k)
-                });
-            let key_us = t_key.elapsed().as_micros();
-            let t_read = std::time::Instant::now();
-            let found = disk_key
-                .as_ref()
-                .and_then(|(id, k)| super::stencil_disk::read(&disk, k, id));
-            if disk_key.is_some() {
-                super::stencil_disk::note(format_args!(
-                    "lookup {url}: key {key_us} us over {} source bytes, read {} us ({})",
-                    source.len(),
-                    t_read.elapsed().as_micros(),
-                    if found.is_some() { "found" } else { "none" }
-                ));
-            }
-            let from_disk = found.and_then(|(words, range)| {
-                let bytes = &super::stencil_disk::bytes_of(&words)[range];
-                let s = unsafe {
-                    script_bindings::stencil_transcode::decode(cx.raw_cx(), options, bytes)
-                };
-                super::stencil_disk::note(format_args!(
-                    "{} {url}",
-                    if s.is_null() { "decode failed" } else { "hit" }
-                ));
-                (!s.is_null()).then_some(s)
+                .filter(|id| !id.is_empty());
+            let intro_str = intro.and_then(|c| c.to_str().ok());
+            let looked = build_id.as_ref().map(|id| {
+                super::stencil_disk::find(
+                    &disk,
+                    id,
+                    url,
+                    line,
+                    intro_str,
+                    &text,
+                    |bytes| {
+                        let s = unsafe {
+                            script_bindings::stencil_transcode::decode(cx.raw_cx(), options, bytes)
+                        };
+                        (!s.is_null()).then_some(s)
+                    },
+                    |s| unsafe { StencilRelease(s) },
+                )
             });
-            match from_disk {
-                Some(s) => (s, true),
-                None => {
-                    let mut text = transform_str_to_source_text(source);
-                    let s = unsafe { compile_to_stencil(cx, options, &mut text) };
+            match looked {
+                Some(super::stencil_disk::Lookup::Hit(s)) => (s, Some(text)),
+                looked => {
+                    let mut t = transform_str_to_source_text(source);
+                    let s = unsafe { compile_to_stencil(cx, options, &mut t) };
                     if s.is_null() {
                         return ptr::null_mut();
                     }
-                    // Queued for the encoder thread (stencil_encoder.rs), with its own reference: no script thread encodes.
-                    if let Some((id, k)) = disk_key {
+                    // Queued for the encoder thread (stencil_encoder.rs), with its own reference and the shared text:
+                    // the key, the full-source hash, the encode and the write all happen there.
+                    if let (Some(id), Some(_)) = (build_id, looked) {
                         super::stencil_disk::note(format_args!("miss {url}"));
                         if unsafe { script_bindings::stencil_transcode::add_ref(s) } {
                             super::stencil_encoder::enqueue(
                                 super::stencil_encoder::PendingEncode {
                                     stencil: s,
-                                    key: k,
+                                    source: text.clone(),
+                                    url: url.to_owned(),
+                                    line,
+                                    intro: intro_str,
                                     build_id: id,
                                     folders: disk,
                                 },
                             );
                         }
                     }
-                    (s, true)
+                    (s, Some(text))
                 },
             }
         },
@@ -203,7 +196,7 @@ pub(crate) unsafe fn compile_module(
     let opts = instantiate_options();
     rooted!(&in(cx) let module = unsafe { InstantiateModuleStencil(cx, &opts, stencil, ptr::null_mut()) });
     if module.is_null() {
-        if fresh {
+        if fresh.is_some() {
             unsafe { StencilRelease(stencil) };
         }
         return ptr::null_mut();
@@ -213,13 +206,13 @@ pub(crate) unsafe fn compile_module(
     if !unsafe { StartCollectingDelazifications1(cx, module.handle(), stencil, &mut result) } {
         unsafe { js::rust::wrappers2::JS_ClearPendingException(cx) };
     }
-    if fresh {
+    if let Some(text) = fresh {
         CACHE.with_borrow_mut(|c| {
             c.push(Entry {
                 url: url.to_owned(),
                 line,
                 intro,
-                source: source.into(),
+                source: text,
                 stencil,
             });
             while c.len() > MAX_ENTRIES
