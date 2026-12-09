@@ -97,6 +97,19 @@ pub enum Phase {
     BootPainter = 77,
     /// `webrender::create_webrender_instance` (renderer, shaders it compiles up front, backend threads).
     BootWebRenderInit = 78,
+    // Partii (SWGL plan, fallback cost): `paint_api::swgl::select_for_webrender`, inside BootPainter.
+    /// The whole SWGL selection: renderer probe, SWGL init attempt and, on a fallback, its teardown.
+    BootSwglSelect = 79,
+    /// `make_current` and `glGetString(GL_RENDERER)` on the system context for the selection rule.
+    BootSwglRenderer = 80,
+    /// The SWGL present target: X11 MIT-SHM image / wl_shm pool (nothing for offscreen).
+    BootSwglPresentSetup = 81,
+    /// `swgl::Context::create`, make current and the default framebuffer at the window size.
+    BootSwglContext = 82,
+    /// The probe present (gate condition (b)).
+    BootSwglProbe = 83,
+    /// A failed SWGL context dropped and the system context made current again (fallback only).
+    BootSwglTeardown = 84,
 }
 
 /// Spans of these phases that follow each other within this gap on one thread, at the same

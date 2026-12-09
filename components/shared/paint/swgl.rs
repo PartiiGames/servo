@@ -111,9 +111,14 @@ mod linux {
     pub fn select_for_webrender(
         system: Rc<dyn RenderingContext>,
     ) -> (Rc<dyn RenderingContext>, Option<swgl::Context>) {
+        use servo_base::frame_trace::{Phase, span};
+        let _span = span(Phase::BootSwglSelect);
         let env = std::env::var("PARTII_SWGL").ok();
-        let _ = system.make_current();
-        let renderer = system.gleam_gl_api().get_string(gl::RENDERER);
+        let renderer = {
+            let _span = span(Phase::BootSwglRenderer);
+            let _ = system.make_current();
+            system.gleam_gl_api().get_string(gl::RENDERER)
+        };
         if !swgl_selected(&renderer, env.as_deref()) {
             say(&format!("off ({})", off_reason(&renderer, env.as_deref())));
             return (system, None);
@@ -134,6 +139,7 @@ mod linux {
             },
             Err(reason) => {
                 say(&format!("fallback {reason}"));
+                let _span = span(Phase::BootSwglTeardown);
                 let _ = system.make_current();
                 (system, None)
             },
@@ -175,6 +181,8 @@ mod linux {
             if size.width == 0 || size.height == 0 {
                 return Err(format!("init: size {}x{}", size.width, size.height));
             }
+            use servo_base::frame_trace::{Phase, span};
+            let present_span = span(Phase::BootSwglPresentSetup);
             let present = match system.swgl_target() {
                 SwglTarget::Unsupported => return Err("init: this rendering context has no SWGL target".into()),
                 SwglTarget::Offscreen => Present::Offscreen,
@@ -183,6 +191,8 @@ mod linux {
                     Present::Wayland(wayland::WaylandPresent::new(display, surface, size)?)
                 },
             };
+            drop(present_span);
+            let context_span = span(Phase::BootSwglContext);
             let context = swgl::Context::create();
             context.make_current();
             let this = SwglRenderingContext {
@@ -196,10 +206,21 @@ mod linux {
                 present_failed: Cell::new(false),
             };
             this.init_framebuffer();
-            if force_fail("present") {
-                return Err("present (PARTII_SWGL_FORCE_FAIL=present)".into());
+            drop(context_span);
+            let probe = {
+                let _span = span(Phase::BootSwglProbe);
+                if force_fail("present") {
+                    Err("present (PARTII_SWGL_FORCE_FAIL=present)".into())
+                } else {
+                    this.present.borrow_mut().probe().map_err(|e| format!("present: {e}"))
+                }
+            };
+            if let Err(e) = probe {
+                // The failed context's teardown, timed (fallback cost; the caller's span covers the rest).
+                let _span = span(Phase::BootSwglTeardown);
+                drop(this);
+                return Err(e);
             }
-            this.present.borrow_mut().probe().map_err(|e| format!("present: {e}"))?;
             Ok(this)
         }
 
