@@ -360,6 +360,8 @@ impl CanvasPaintThread {
             },
             CanvasCommand::UpdateImage(canvas_epoch) => {
                 let prof = servo_base::partii_prof::start();
+                // Partii (perf, putImageData): pooled buffers unused for a few seconds go.
+                pixels::buffer_pool::prune();
                 self.canvas(canvas_id).update_image_rendering(canvas_epoch);
                 servo_base::partii_prof::stop(servo_base::partii_prof::Counter::UpdateCanvas, prof);
             },
