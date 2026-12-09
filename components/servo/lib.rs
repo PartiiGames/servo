@@ -89,6 +89,8 @@ pub use resources;
 /// Partii: register hot functions (Hot TS compiled to C) for the `PartiiHot` namespace.
 pub use script::partii_hot;
 pub use servo_base::generic_channel::GenericSender;
+/// Partii (boot-spans): embedders start the trace's clock first thing in main() (`frame_trace::start_clock`).
+pub use servo_base::frame_trace;
 pub use servo_base::id::WebViewId;
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};

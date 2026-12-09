@@ -379,6 +379,72 @@ pub fn flush() {
     });
 }
 
+/// Partii (boot-spans): starts the trace's clock now when the trace is on (an embedder calls it first thing in main(),
+/// so the start-up spans and the clock line up with exec), and records in the info file how many ms after the
+/// process started that clock started (`clock_after_exec_ms`; Linux: /proc start time, 10 ms ticks; macOS:
+/// proc_pidinfo, microseconds). Nothing when the trace is off.
+pub fn start_clock() {
+    if !enabled() {
+        return;
+    }
+    if let Some(ms) = clock_after_exec_ms() {
+        info("clock_after_exec_ms", &format!("{ms:.3}"));
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+#[allow(unsafe_code)]
+fn clock_after_exec_ms() -> Option<f64> {
+    // /proc/self/stat field 22 (starttime, clock ticks since boot); fields after the comm's ")" start at field 3.
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let ticks: f64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let clock = libc::CLOCK_MONOTONIC;
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return None;
+    }
+    let age_ms = ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6 - ticks * 1000.0 / hz as f64;
+    Some(age_ms - START.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+fn clock_after_exec_ms() -> Option<f64> {
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut bsd as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64() *
+        1000.0;
+    let exec_ms = bsd.pbi_start_tvsec as f64 * 1000.0 + bsd.pbi_start_tvusec as f64 / 1000.0;
+    Some(now_ms - exec_ms - START.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[cfg(not(unix))]
+fn clock_after_exec_ms() -> Option<f64> {
+    None
+}
+
 /// A fact for the trace's info file (one JSON line): e.g. `info("gl_renderer", ...)`. The first
 /// line written is the clock's start as Unix ms.
 pub fn info(key: &str, value: &str) {
