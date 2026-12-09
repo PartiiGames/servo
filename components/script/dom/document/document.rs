@@ -131,6 +131,7 @@ use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementType
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
+use script_bindings::reflector::DomObject;
 use crate::dom::bindings::root::{
     Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional, UnrootedDom,
 };
@@ -2025,8 +2026,16 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
+    #[expect(unsafe_code)]
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
         self.running_animation_callbacks.set(true);
+        // Tell SpiderMonkey this realm is animating, as Firefox's refresh driver does on every frame
+        // (nsRefreshDriver::RunFrameRequestCallbacks). Without it a major GC discards the realm's JIT code
+        // (GCRuntime::shouldPreserveJITCode: IsCurrentlyAnimating), and every hot function of a running game is
+        // recompiled from the interpreter up after each major GC.
+        unsafe {
+            js::jsapi::js::NotifyAnimationActivity(self.global().reflector().get_jsobject().get());
+        }
         let timing = self.global().performance(cx).Now();
 
         let num_callbacks = self.animation_frame_list.borrow().len();
