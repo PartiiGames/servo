@@ -331,6 +331,13 @@ impl Painter {
                 // Partii (SWGL): WebRender's software compositor over SWGL (its composite thread composites
                 // tiles while the render thread rasterises); PARTII_SWGL_COMPOSITOR=draw keeps WebRender's
                 // own tile drawing (for A/B).
+                // Partii (SWGL): as WebRender's own software setups (wrench --software, Gecko's SWGL): caches
+                // are cleared by scissored clears, not quads (a quad clear sets glDepthFunc(GL_ALWAYS), which SWGL
+                // does not implement), and SWGL's advanced blend equations are used for mix-blend-mode.
+                #[cfg(target_os = "linux")]
+                clear_caches_with_quads: swgl_context.is_none(),
+                #[cfg(target_os = "linux")]
+                allow_advanced_blend_equation: swgl_context.is_some(),
                 #[cfg(target_os = "linux")]
                 compositor_config: match swgl_context {
                     Some(swgl) if std::env::var("PARTII_SWGL_COMPOSITOR").as_deref() != Ok("draw") => {
