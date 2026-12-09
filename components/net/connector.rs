@@ -459,6 +459,11 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
 /// the initialization will happen much later, on a tokio runtime thread.
 #[inline]
 pub fn prewarm_tls() {
+    // partii (cut 1a): with PARTII_TLS_LAZY=1 nothing is prewarmed; the entropy is gathered at the first
+    // TLS use instead (a game served from file: or localhost never pays for it).
+    if partii_tls_lazy() {
+        return;
+    }
     #[servo_tracing::instrument]
     fn prewarm_tls_impl() {
         let mut sink = [0u8; 32];
@@ -473,6 +478,60 @@ pub fn prewarm_tls() {
         .spawn(prewarm_tls_impl)
     {
         warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+    }
+}
+
+/// partii (cut 1a, A/B switch until the gate judges it): PARTII_TLS_LAZY=1 skips the TLS prewarm thread and
+/// loads the platform certificate store at the first certificate check instead of at resource-thread start-up
+/// (a cold start read ~250 files under /etc/ssl/certs and spent ~45 ms CPU on entropy before the first paint).
+pub fn partii_tls_lazy() -> bool {
+    static LAZY: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("PARTII_TLS_LAZY").is_ok_and(|v| v == "1"));
+    *LAZY
+}
+
+/// The platform verifier, created on its first use (see [partii_tls_lazy]).
+#[derive(Debug)]
+struct PartiiLazyPlatformVerifier;
+
+impl ServerCertVerifier for PartiiLazyPlatformVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        RUSTLS_PLATFORM_VERIFIER_CACHE.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        RUSTLS_PLATFORM_VERIFIER_CACHE.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        RUSTLS_PLATFORM_VERIFIER_CACHE.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        RUSTLS_PLATFORM_VERIFIER_CACHE.supported_verify_schemes()
     }
 }
 
@@ -500,6 +559,9 @@ impl CertificateVerificationOverrideVerifier {
         let use_webpki_roots = cfg!(target_os = "android") || pref!(network_use_webpki_roots);
         let main_verifier = if !use_webpki_roots {
             let verifier = match ca_certficates {
+                CACertificates::Default if partii_tls_lazy() => {
+                    Arc::new(PartiiLazyPlatformVerifier) as Arc<dyn ServerCertVerifier>
+                },
                 CACertificates::Default => RUSTLS_PLATFORM_VERIFIER_CACHE.clone(),
                 // Android doesn't support `Verifier::new_with_extra_roots`, but currently Android
                 // never uses the platform verifier at all.
