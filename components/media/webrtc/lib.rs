@@ -93,6 +93,11 @@ pub trait WebRtcControllerBackend: Send {
     fn set_direction(&mut self, _id: TransceiverId, _direction: RtpDirection) -> WebRtcResult {
         Err(WebRtcError::Backend("transceivers unsupported".into()))
     }
+    /// The transceiver was made by `addTrack`, not `addTransceiver`: a remote offer's new m-line
+    /// of its kind may be associated with it (webrtc-pc). Backends without reuse ignore it.
+    fn mark_add_track(&mut self, _id: TransceiverId) -> WebRtcResult {
+        Ok(())
+    }
     /// `transceiver.stop()`: the next offer carries the m-line with port 0.
     fn stop_transceiver(&mut self, _id: TransceiverId) -> WebRtcResult {
         Err(WebRtcError::Backend("transceivers unsupported".into()))
@@ -222,6 +227,9 @@ pub struct RtpStats {
     pub round_trip_time: Option<f64>,
     /// Milliseconds since the Unix epoch.
     pub timestamp: f64,
+    /// For the other stats types (transport, candidate-pair, local-/remote-candidate): their
+    /// fields as a JSON fragment starting with a comma; empty for RTP stats.
+    pub extra: String,
 }
 
 pub trait WebRtcSignaller: Send {

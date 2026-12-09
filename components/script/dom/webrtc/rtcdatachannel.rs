@@ -81,6 +81,11 @@ pub(crate) struct RTCDataChannel {
     negotiated: bool,
     id: Option<u16>,
     ready_state: Cell<RTCDataChannelState>,
+    /// bufferedAmount: grown by send(), set from the backend as SCTP drains.
+    buffered_amount: Cell<u32>,
+    /// Bytes given to the backend by send() in all (bufferedAmount = backend queue + sent - accepted).
+    sent_total: Cell<u64>,
+    buffered_amount_low_threshold: Cell<u32>,
     binary_type: DomRefCell<DOMString>,
     peer_connection: Dom<RTCPeerConnection>,
     droppable: DroppableRTCDataChannel,
@@ -117,7 +122,10 @@ impl RTCDataChannel {
             negotiated: options.negotiated,
             id: options.id,
             ready_state: Cell::new(RTCDataChannelState::Connecting),
-            binary_type: DomRefCell::new(DOMString::from_static("blob")),
+            buffered_amount: Cell::new(0),
+            sent_total: Cell::new(0),
+            buffered_amount_low_threshold: Cell::new(0),
+            binary_type: DomRefCell::new(DOMString::from_static("arraybuffer")),
             peer_connection: Dom::from_ref(peer_connection),
             droppable: DroppableRTCDataChannel::new(WeakRef::new(peer_connection), servo_media_id),
         })
@@ -180,8 +188,15 @@ impl RTCDataChannel {
     pub(crate) fn on_error(&self, cx: &mut CurrentRealm, error: WebRtcError) {
         let global = self.global();
         let window = global.as_window();
+        // The backend marks a transport failure ("sctp-failure: ...", the peer closed the connection).
+        let WebRtcError::Backend(ref text) = error;
+        let detail = if text.starts_with("sctp-failure") {
+            RTCErrorDetailType::Sctp_failure
+        } else {
+            RTCErrorDetailType::Data_channel_failure
+        };
         let init = RTCErrorInit {
-            errorDetail: RTCErrorDetailType::Data_channel_failure,
+            errorDetail: detail,
             httpRequestStatusCode: None,
             receivedAlert: None,
             sctpCauseCode: None,
@@ -243,6 +258,25 @@ impl RTCDataChannel {
         );
     }
 
+    /// The backend's count of bytes not yet sent; `bufferedamountlow` when it falls to the threshold.
+    pub(crate) fn on_buffered_amount(&self, cx: &mut JSContext, queued: usize, accepted: u64) {
+        let was = self.buffered_amount.get();
+        let in_flight = self.sent_total.get().saturating_sub(accepted);
+        let now = (queued as u64).saturating_add(in_flight).min(u32::MAX as u64) as u32;
+        self.buffered_amount.set(now);
+        let t = self.buffered_amount_low_threshold.get();
+        if was > t && now <= t {
+            let event = Event::new(
+                cx,
+                &self.global(),
+                stylo_atoms::Atom::from("bufferedamountlow"),
+                EventBubbles::DoesNotBubble,
+                EventCancelable::NotCancelable,
+            );
+            event.upcast::<Event>().fire(cx, self.upcast());
+        }
+    }
+
     pub(crate) fn on_state_change(&self, cx: &mut JSContext, state: DataChannelState) {
         if let DataChannelState::Closing = state {
             let event = Event::new(
@@ -279,7 +313,14 @@ impl RTCDataChannel {
         let Some(controller) = controller.as_ref() else {
             return Err(Error::InvalidState(None));
         };
+        let len = match &message {
+            DataChannelMessage::Text(t) => t.len(),
+            DataChannelMessage::Binary(b) => b.len(),
+        };
         controller.send_data_channel_message(&self.get_servo_media_id(), message);
+        self.sent_total.set(self.sent_total.get() + len as u64);
+        self.buffered_amount
+            .set(self.buffered_amount.get().saturating_add(len.min(u32::MAX as usize) as u32));
 
         Ok(())
     }
@@ -349,12 +390,18 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
         self.ready_state.get()
     }
 
-    // XXX We need a way to know when the underlying data transport
-    // actually sends data from its queue to decrease buffered amount.
+    /// <https://w3c.github.io/webrtc-pc/#dom-datachannel-bufferedamount>
+    fn BufferedAmount(&self) -> u32 {
+        self.buffered_amount.get()
+    }
 
-    //    fn BufferedAmount(&self) -> u32;
-    //    fn BufferedAmountLowThreshold(&self) -> u32;
-    //    fn SetBufferedAmountLowThreshold(&self, value: u32) -> ();
+    fn BufferedAmountLowThreshold(&self) -> u32 {
+        self.buffered_amount_low_threshold.get()
+    }
+
+    fn SetBufferedAmountLowThreshold(&self, value: u32) {
+        self.buffered_amount_low_threshold.set(value);
+    }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-close>
     fn Close(&self) {
@@ -370,11 +417,13 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
+    /// The spec's attribute is the BinaryType enum: any other value is ignored (WPT
+    /// RTCDataChannel-binaryType), never an error. (This used to test `!= "blob" || != "arraybuffer"`,
+    /// always true, so every `binaryType = "arraybuffer"` threw a SyntaxError.)
     fn SetBinaryType(&self, value: DOMString) -> Fallible<()> {
-        if value != "blob" || value != "arraybuffer" {
-            return Err(Error::Syntax(None));
+        if value == "blob" || value == "arraybuffer" {
+            *self.binary_type.borrow_mut() = value;
         }
-        *self.binary_type.borrow_mut() = value;
         Ok(())
     }
 

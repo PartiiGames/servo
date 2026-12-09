@@ -122,6 +122,20 @@ impl MediaStreamTrack {
         )
     }
 
+    /// A remote track (an RTCRtpReceiver's): watched like a capture track, so the backend's
+    /// mute/unmute (no packets / packets again) and ended (stopped transceiver, closed pc) reach it.
+    /// Unwatched, a receiver track never fired `unmute` (WPT remote-track-mute).
+    pub(crate) fn new_remote(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        id: MediaStreamId,
+        ty: MediaStreamType,
+    ) -> DomRoot<MediaStreamTrack> {
+        let track = Self::new(cx, global, id, ty);
+        track.watch();
+        track
+    }
+
     /// A track of getUserMedia, with what it opened.
     pub(crate) fn new_capture(
         cx: &mut js::context::JSContext,
@@ -152,9 +166,9 @@ impl MediaStreamTrack {
         }
     }
 
-    /// mute / unmute / ended from the registry, as events on the script thread. Only the tracks
-    /// getUserMedia returns watch: the watcher keeps its track alive until it ends or stops (a live
-    /// capture track that can still fire `ended`).
+    /// mute / unmute / ended from the registry, as events on the script thread. The tracks
+    /// getUserMedia returns and receiver tracks watch: the watcher keeps its track alive until it
+    /// ends or stops (a live track that can still fire `ended`).
     fn watch(&self) {
         if !live::is_live(&self.id) {
             return;

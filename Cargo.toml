@@ -457,6 +457,8 @@ taffy = { path = "third_party/taffy" }
 # the borrow flag (parallel GC marking; docs: third_party/PARTII.md).
 html5ever = { path = "third_party/html5ever" }
 xml5ever = { path = "third_party/xml5ever" }
+# Partii fork: sctp-proto 0.10.9 (str0m's SCTP), empty data channel messages are sent (docs: third_party/PARTII.md).
+sctp-proto = { path = "third_party/sctp-proto" }
 # If you need to temporarily test Servo with a local fork of some upstream
 # crate, add that here. Use the form:
 #

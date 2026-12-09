@@ -8285,8 +8285,6 @@ dependencies = [
 [[package]]
 name = "sctp-proto"
 version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622"
 dependencies = [
  "bytes",
  "crc",
@@ -9435,9 +9433,11 @@ dependencies = [
  "servo-media-streams",
  "servo-media-traits",
  "servo-media-webrtc",
+ "socket2",
  "str0m",
  "symphonia",
  "symphonia-adapter-libopus",
+ "uuid",
 ]
 
 [[package]]

@@ -343,7 +343,7 @@ impl RTCPeerConnection {
             let t = match existing {
                 Some(t) => t,
                 None if st.added_by_remote => {
-                    let track = MediaStreamTrack::new(cx, &global, st.receiver_track, st.kind);
+                    let track = MediaStreamTrack::new_remote(cx, &global, st.receiver_track, st.kind);
                     let receiver = RTCRtpReceiver::new(cx, &global, &track);
                     let sender = RTCRtpSender::new(cx, &global, None);
                     let t = RTCRtpTransceiver::new(
@@ -427,7 +427,10 @@ impl RTCPeerConnection {
             },
             "remote audio",
         );
-        let recv_track = MediaStreamTrack::new(cx, &global, recv_id, kind);
+        // Muted from the start, before the track watches it (the backend's own set_muted(true) is
+        // then no change, so no stray `mute` event).
+        recv_src.set_muted(true);
+        let recv_track = MediaStreamTrack::new_remote(cx, &global, recv_id, kind);
         let receiver = RTCRtpReceiver::new(cx, &global, &recv_track);
         let sender = RTCRtpSender::new(cx, &global, track);
         let id = TransceiverId::new();
@@ -457,13 +460,27 @@ impl RTCPeerConnection {
         }
 
         match event {
-            DataChannelEvent::NewChannel => {
+            DataChannelEvent::NewChannel | DataChannelEvent::NewRemote(_) => {
+                // The remote channel's label and parameters, when the backend knows them.
+                let (label, init) = match event {
+                    DataChannelEvent::NewRemote(i) => {
+                        let mut d = RTCDataChannelInit::empty();
+                        d.ordered = i.ordered;
+                        d.maxPacketLifeTime = i.max_packet_life_time;
+                        d.maxRetransmits = i.max_retransmits;
+                        d.protocol = USVString::from(i.protocol);
+                        d.negotiated = i.negotiated;
+                        d.id = i.id;
+                        (i.label, d)
+                    },
+                    _ => (String::new(), RTCDataChannelInit::empty()),
+                };
                 let Ok(channel) = RTCDataChannel::new(
                     cx,
                     &self.global(),
                     self,
-                    USVString::from(String::new()),
-                    &RTCDataChannelInit::empty(),
+                    USVString::from(label),
+                    &init,
                     Some(channel_id),
                 ) else {
                     warn!("webrtc: could not set up remote data channel {channel_id:?}");
@@ -498,7 +515,10 @@ impl RTCPeerConnection {
                     DataChannelEvent::Error(error) => channel.on_error(cx, error),
                     DataChannelEvent::OnMessage(message) => channel.on_message(cx, message),
                     DataChannelEvent::StateChange(state) => channel.on_state_change(cx, state),
-                    DataChannelEvent::NewChannel => unreachable!(),
+                    DataChannelEvent::BufferedAmount { queued, accepted } => {
+                        channel.on_buffered_amount(cx, queued, accepted)
+                    },
+                    DataChannelEvent::NewChannel | DataChannelEvent::NewRemote(_) => unreachable!(),
                 }
             },
         };
@@ -613,15 +633,37 @@ impl RTCPeerConnection {
         event.upcast::<Event>().fire(cx, self.upcast());
     }
 
+    /// The operations chain (webrtc-pc "chain an operation"), as far as the backend needs it:
+    /// createOffer/createAnswer, setLocal/RemoteDescription and addIceCandidate reach the backend
+    /// from a queued task, in call order, so what the page does synchronously after the call
+    /// (addTrack, addTransceiver, direction, createDataChannel) is in place first, as in browsers
+    /// (WPT: addTrack while sRD(offer) is pending takes the offer's m-line).
+    fn chain(&self, op: Box<dyn FnOnce(&RTCPeerConnection) + Send>) {
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .networking_task_source()
+            .queue(task!(rtc_operation: move || {
+                let this = this.root();
+                if !this.closed.get() {
+                    op(&this);
+                }
+            }));
+    }
+
     /// createOffer / createAnswer: each call resolves with the backend's description, or
     /// rejects with its error.
     fn create_description(&self, ty: SdpType, p: &RootedPromise) {
+        let promise = TrustedPromise::new(p);
+        self.chain(Box::new(move |this| this.create_description_now(ty, promise)));
+    }
+
+    fn create_description_now(&self, ty: SdpType, promise: TrustedPromise) {
         let task_source = self
             .global()
             .task_manager()
             .networking_task_source()
             .to_sendable();
-        let promise = TrustedPromise::new(p);
         self.controller
             .borrow()
             .as_ref()
@@ -645,8 +687,12 @@ impl RTCPeerConnection {
 
     /// setLocalDescription / setRemoteDescription.
     fn set_description(&self, which: DescriptionType, desc: SessionDescription, p: &RootedPromise) {
-        let this = Trusted::new(self);
         let promise = TrustedPromise::new(p);
+        self.chain(Box::new(move |this| this.set_description_now(which, desc, promise)));
+    }
+
+    fn set_description_now(&self, which: DescriptionType, desc: SessionDescription, promise: TrustedPromise) {
+        let this = Trusted::new(self);
         let task_source = self
             .global()
             .task_manager()
@@ -722,6 +768,15 @@ fn resolve_stats(cx: &mut JSContext, promise: &Promise, stats: Vec<RtpStats>) {
 
 fn stats_json(st: &RtpStats) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    if st.type_ != "inbound-rtp" && st.type_ != "outbound-rtp" {
+        return format!(
+            "{{\"id\":\"{}\",\"type\":\"{}\",\"timestamp\":{}{}}}",
+            esc(&st.id),
+            st.type_,
+            st.timestamp,
+            st.extra
+        );
+    }
     let mut v = format!(
         "{{\"id\":\"{}\",\"type\":\"{}\",\"kind\":\"{}\",\"timestamp\":{},\"ssrc\":{}",
         esc(&st.id),
@@ -802,7 +857,12 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         candidate: &RTCIceCandidateInit,
     ) -> RootedPromise {
         let p = Promise::new_in_realm(current_realm);
-        if candidate.sdpMid.is_none() && candidate.sdpMLineIndex.is_none() {
+        // Step 4: only a non-empty candidate needs sdpMid or sdpMLineIndex. addIceCandidate(null) or
+        // {candidate: ""} is end-of-candidates and resolves (the backend ignores an empty line).
+        if !candidate.candidate.is_empty() &&
+            candidate.sdpMid.is_none() &&
+            candidate.sdpMLineIndex.is_none()
+        {
             p.reject_error(
                 current_realm,
                 Error::Type(c"one of sdpMid and sdpMLineIndex must be set".to_owned()),
@@ -810,26 +870,17 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             return p;
         }
 
-        // XXXManishearth add support for sdpMid
-        if candidate.sdpMLineIndex.is_none() {
-            p.reject_error(
-                current_realm,
-                Error::Type(c"servo only supports sdpMLineIndex right now".to_owned()),
-            );
-            return p;
-        }
-
-        // XXXManishearth this should be enqueued
-        // https://w3c.github.io/webrtc-pc/#enqueue-an-operation
-
-        self.controller
-            .borrow_mut()
-            .as_ref()
-            .unwrap()
-            .add_ice_candidate(IceCandidate {
-                sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
-                candidate: candidate.candidate.to_string(),
-            });
+        // On the operations chain (after a description set just before it). The backend bundles every
+        // m-line on one transport, so an sdpMid without an index needs no lookup.
+        let c = IceCandidate {
+            sdp_mline_index: candidate.sdpMLineIndex.unwrap_or(0) as u32,
+            candidate: candidate.candidate.to_string(),
+        };
+        self.chain(Box::new(move |this| {
+            if let Some(ctl) = this.controller.borrow().as_ref() {
+                ctl.add_ice_candidate(c);
+            }
+        }));
 
         // XXXManishearth add_ice_candidate should have a callback
         p.resolve_native(current_realm, &());
@@ -1023,12 +1074,32 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         {
             return Err(Error::InvalidAccess(None));
         }
+        // webrtc-pc addTrack step 7: a transceiver of the track's kind that has never sent (one a
+        // remote offer made, typically) takes the track, so the answer can send it.
+        let reuse = self
+            .transceivers
+            .borrow()
+            .iter()
+            .find(|t| t.reusable_for_add_track() && t.receiver().Track().ty() == track.ty())
+            .map(|t| DomRoot::from_ref(&**t));
+        if let Some(t) = reuse {
+            let sender = t.sender();
+            sender.set_track(track);
+            if let Some(c) = self.controller.borrow().as_ref() {
+                c.replace_track(t.id(), Some(track.id()), Box::new(|_| {}));
+            }
+            t.start_sending();
+            return Ok(sender);
+        }
         let t = self.add_transceiver(
             cx,
             track.ty(),
             Some(track),
             RTCRtpTransceiverDirection::Sendrecv,
         );
+        if let Some(c) = self.controller.borrow().as_ref() {
+            c.mark_add_track(t.id());
+        }
         Ok(t.sender())
     }
 

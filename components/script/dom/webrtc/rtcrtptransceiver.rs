@@ -10,6 +10,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use servo_media::webrtc::{RtpDirection, TransceiverId};
 
+use crate::dom::bindings::codegen::Bindings::RTCRtpSenderBinding::RTCRtpSenderMethods;
 use crate::dom::bindings::codegen::Bindings::RTCRtpTransceiverBinding::{
     RTCRtpTransceiverDirection, RTCRtpTransceiverMethods,
 };
@@ -90,6 +91,27 @@ impl RTCRtpTransceiver {
             self.mark_stopped();
         }
         self.current_direction.set(current.map(to_dom));
+    }
+
+    /// addTrack's reuse test (webrtc-pc addTrack step 7): not stopped, no sender track, never
+    /// used to send.
+    pub(crate) fn reusable_for_add_track(&self) -> bool {
+        !self.stopped.get() &&
+            self.sender.GetTrack().is_none() &&
+            !matches!(
+                self.current_direction.get(),
+                Some(RTCRtpTransceiverDirection::Sendrecv | RTCRtpTransceiverDirection::Sendonly)
+            )
+    }
+
+    /// addTrack took this transceiver: recvonly becomes sendrecv, inactive sendonly.
+    pub(crate) fn start_sending(&self) {
+        let d = match self.direction.get() {
+            RTCRtpTransceiverDirection::Recvonly => RTCRtpTransceiverDirection::Sendrecv,
+            RTCRtpTransceiverDirection::Inactive => RTCRtpTransceiverDirection::Sendonly,
+            d => d,
+        };
+        let _ = self.SetDirection(d);
     }
 
     pub(crate) fn mark_stopped(&self) {
