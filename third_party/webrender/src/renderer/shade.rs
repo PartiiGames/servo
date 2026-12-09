@@ -1096,22 +1096,12 @@ impl Shaders {
         Some(kind)
     }
 
-    /// Partii (optb, 2026-12-09): the programs of the generic base set G, exactly the list
-    /// `precache_all` enumerates (the gfx_precache_shaders / FULL_COMPILE path), in its order.
-    pub(crate) fn partii_base_programs(&mut self) -> Vec<crate::device::BaseProgram> {
+    /// Partii (optb, 2026-12-09): the full names of the programs `precache_all` enumerates (the
+    /// gfx_precache_shaders / FULL_COMPILE path), in its order: the programs of the generic base set G
+    /// on this device (device/partii_warm.rs keeps the file's lines for these).
+    pub(crate) fn partii_base_programs(&mut self) -> Vec<String> {
         let pending = self.precache_all(ShaderPrecacheFlags::FULL_COMPILE);
-        pending
-            .remaining_shaders
-            .iter()
-            .map(|h| {
-                let s = self.loader.get(*h);
-                crate::device::BaseProgram {
-                    full_name: s.partii_full_name(),
-                    name: s.name,
-                    features: s.features.clone(),
-                }
-            })
-            .collect()
+        pending.remaining_shaders.iter().map(|h| self.loader.get(*h).partii_full_name()).collect()
     }
 
     #[must_use]

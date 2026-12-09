@@ -1,0 +1,13 @@
+# Partii (optb, 2026-12-09): prints WebRender's own shader table (webrender_build get_shader_features)
+# for the generic base set generator (../gen_base_set.py). Its own workspace: not part of Servo's build.
+[package]
+name = "partii-base-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The exact version the fork's Cargo.lock pins for webrender (checked by gen_base_set.py).
+webrender_build = "=0.70.0"
+
+[workspace]

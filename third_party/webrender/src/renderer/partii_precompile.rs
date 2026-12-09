@@ -48,23 +48,22 @@
 
 //!
 //! Partii (optb, 2026-12-09): `PARTII_WR_BASE=1` compiles the generic base set G instead of the corpus
-//! seed (runtime harness/perf/wr-optb-gate.txt; an A/B switch until that gate passes, default off). G is
-//! made here at run time from WebRender's own program table (`Shaders::partii_base_programs`, the list
-//! `precache_all` enumerates) and one fixed expansion (device/partii_warm.rs `partii_base_entries`), so
-//! no game or recording is an input. The thread first runs WebRender's own FULL_COMPILE precache of every
-//! program, then draws G's states, then G's states again on a second program set (each program's states
-//! in reverse order: every state of G is then built both as a program's first variant and as a later one,
-//! the second pass's reason below, without states outside G), and only then the per-player recorded states
-//! as before. On a hardware GL it runs only with `PARTII_WR_BASE_HW=1` as well (default off: hardware
-//! ships only after a real-GPU pass, gate addition 1), and there it links the programs and draws nothing
-//! (a GPU builds its variants at link time). The end line `partii-wr-base: G <n> states (<p> programs),
-//! compiled in <ms> ms CPU <ms>` gives G's size and cost; CPU is this thread's own CPU time.
+//! seed (runtime harness/perf/wr-optb-gate.txt; an A/B switch until that gate passes, default off). G is a
+//! build-time file (device/partii_base_set.txt, made from WebRender's own code by
+//! third_party/webrender/partii/gen_base_set.py, generator rule v2); this device keeps the lines whose
+//! program its own precache list (`Shaders::precache_all`) holds. The thread first runs WebRender's own
+//! FULL_COMPILE precache of every program, then draws G's states, then G's states again on a second program
+//! set (each program's states in reverse order: every state of G is then built both as a program's first
+//! variant and as a later one, the second pass's reason below, without states outside G), and only then the
+//! per-player recorded states as before. On a hardware GL it runs only with `PARTII_WR_BASE_HW=1` as well
+//! (default off: hardware ships only after a real-GPU pass, gate addition 1), and there it links the
+//! programs and draws nothing (a GPU builds its variants at link time). The end line `partii-wr-base: G <n>
+//! states (<p> programs), compiled in <ms> ms CPU <ms>` gives G's size on this device and its cost; CPU is
+//! this thread's own CPU time.
 
-use crate::device::{BaseUnit, Device, TextureFilter, UploadMethod, WarmEntry, WarmScratch};
-use crate::renderer::{ShaderPrecacheFlags, TextureSampler, MAX_VERTEX_TEXTURE_WIDTH};
-use crate::renderer::gpu_buffer::{GpuBufferBlockF, GpuBufferBlockI};
-use crate::device::{TextureSlot, Texel};
-use api::ImageFormat;
+use crate::device::{Device, UploadMethod, WarmEntry, WarmScratch};
+use crate::renderer::ShaderPrecacheFlags;
+use std::collections::HashSet;
 use crate::renderer::{shade::Shaders, vertex};
 use crate::renderer::init::WebRenderOptions;
 use std::collections::VecDeque;
@@ -570,59 +569,6 @@ fn second_pass(
 }
 
 
-/// Partii (optb, 2026-12-09): G's sampler set, the same for every program (the gate's generator rule):
-/// WebRender's internal data textures at the formats and smallest sizes it allocates them with (vertex
-/// data textures: transforms, render tasks, primitive headers F/I, MAX_VERTEX_TEXTURE_WIDTH wide and at
-/// least PARTII_VERTEX_TEXTURE_MIN_HEIGHT rows; GPU buffers F/I, as wide and at least
-/// PARTII_GPU_BUFFER_MIN_HEIGHT rows; the dither matrix, 8x8 R8, which the renderer binds with every
-/// instanced batch when dithering is on; all nearest), and the clip mask as R8 linear power-of-two.
-/// Formats come from the allocating code (VertexDataTextures::partii_formats, Texel::image_format), not
-/// from any recording.
-fn base_units(dithering: bool) -> Vec<BaseUnit> {
-    let slot = |s: TextureSampler| -> usize { let t: TextureSlot = s.into(); t.0 };
-    let w = MAX_VERTEX_TEXTURE_WIDTH as i32;
-    let vh = vertex::PARTII_VERTEX_TEXTURE_MIN_HEIGHT;
-    let gh = crate::renderer::Renderer::PARTII_GPU_BUFFER_MIN_HEIGHT;
-    let [transforms, render_tasks, headers_f, headers_i] = vertex::VertexDataTextures::partii_formats();
-    let mut units = vec![
-        BaseUnit::sized(slot(TextureSampler::TransformPalette), transforms, w, vh, TextureFilter::Nearest),
-        BaseUnit::sized(slot(TextureSampler::RenderTasks), render_tasks, w, vh, TextureFilter::Nearest),
-        BaseUnit::sized(slot(TextureSampler::PrimitiveHeadersF), headers_f, w, vh, TextureFilter::Nearest),
-        BaseUnit::sized(slot(TextureSampler::PrimitiveHeadersI), headers_i, w, vh, TextureFilter::Nearest),
-        BaseUnit::sized(slot(TextureSampler::GpuBufferF), GpuBufferBlockF::image_format(), w, gh, TextureFilter::Nearest),
-        BaseUnit::sized(slot(TextureSampler::GpuBufferI), GpuBufferBlockI::image_format(), w, gh, TextureFilter::Nearest),
-        BaseUnit {
-            unit: slot(TextureSampler::ClipMask),
-            format: ImageFormat::R8,
-            pot_w: true,
-            pot_h: true,
-            filter: TextureFilter::Linear,
-        },
-    ];
-    if dithering {
-        // renderer/init.rs: the dither matrix, made only with dithering on.
-        units.push(BaseUnit::sized(slot(TextureSampler::Dither), ImageFormat::R8, 8, 8, TextureFilter::Nearest));
-    }
-    units.sort_by_key(|u| u.unit);
-    units
-}
-
-/// G's two colour sources on unit 0: RGBA8 linear, power-of-two and not (the llvmpipe key holds both
-/// flags; texture-cache pages are power-of-two, render-task and picture outputs follow content sizes).
-fn base_color0() -> Vec<BaseUnit> {
-    let slot: TextureSlot = TextureSampler::Color0.into();
-    [true, false]
-        .iter()
-        .map(|&pot| BaseUnit {
-            unit: slot.0,
-            format: ImageFormat::RGBA8,
-            pot_w: pot,
-            pot_h: pot,
-            filter: TextureFilter::Linear,
-        })
-        .collect()
-}
-
 /// This thread's CPU time in ms (Linux and macOS, 64-bit; None elsewhere).
 fn thread_cpu_ms() -> Option<f64> {
     #[cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
@@ -663,10 +609,16 @@ fn base_set(
     let t0 = Instant::now();
     let c0 = thread_cpu_ms();
     let programs = shaders.partii_base_programs();
-    let entries = match mode {
-        BaseMode::States => device.partii_base_entries(&programs, &base_color0(), &base_units(options.enable_dithering)),
-        BaseMode::LinkOnly => Vec::new(),
+    let (entries, file_states) = match mode {
+        BaseMode::States => {
+            let set: HashSet<String> = programs.iter().cloned().collect();
+            device.partii_base_entries(&set)
+        },
+        BaseMode::LinkOnly => (Vec::new(), 0),
     };
+    let mut drawn_programs: Vec<&str> = entries.iter().map(|e| e.program.as_str()).collect();
+    drawn_programs.dedup();
+    let g_programs = drawn_programs.len();
     // The precache draw: every program linked through WebRender's own path.
     let mut pending = shaders.precache_all(ShaderPrecacheFlags::FULL_COMPILE);
     let mut linked = 0;
@@ -739,9 +691,11 @@ fn base_set(
         ));
     }
     eprintln!(
-        "partii-wr-base: G {} states ({} programs), compiled in {:.0} ms CPU {cpu} ms{note}",
+        "partii-wr-base: G {} states ({} programs), compiled in {:.0} ms CPU {cpu} ms; file {file_states} states, \
+         precache list {} programs{note}",
         entries.len(),
-        programs.len(),
+        if mode == BaseMode::LinkOnly { programs.len() } else { g_programs },
         t0.elapsed().as_secs_f64() * 1000.0,
+        programs.len(),
     );
 }

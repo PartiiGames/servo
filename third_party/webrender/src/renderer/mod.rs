@@ -3755,7 +3755,8 @@ impl Renderer {
     }
 
     /// Partii (optb, 2026-12-09): the smallest GPU buffer texture height (rows are allocated in
-    /// eights), named so the generic base set (renderer/partii_precompile.rs) uses the same size.
+    /// eights), named so the generic base set's generator (third_party/webrender/partii/gen_base_set.py)
+    /// reads the same size.
     pub(crate) const PARTII_GPU_BUFFER_MIN_HEIGHT: i32 = 8;
 
     fn update_gpu_buffer_texture<T: Texel>(
