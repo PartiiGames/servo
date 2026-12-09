@@ -847,6 +847,13 @@ impl Window {
         &self.user_scripts
     }
 
+    /// Partii (stream sp-jquery): whether `doc` is this window's own document (its browsing
+    /// context's), not one it merely created (DOMParser, XHR `responseXML`, `createHTMLDocument`,
+    /// `new Document()`), which share the window but have no browsing context.
+    pub(crate) fn is_own_document(&self, doc: &Document) -> bool {
+        doc.has_browsing_context() && self.document.get().is_some_and(|d| std::ptr::eq(&*d, doc))
+    }
+
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
         self.player_context.clone()
     }

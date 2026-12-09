@@ -11,6 +11,13 @@ use crate::realms::enter_auto_realm;
 
 pub(crate) fn load_script(head: &HTMLHeadElement) {
     let doc = head.owner_document();
+    // Partii (stream sp-jquery, 2026-12-09): user scripts belong to the page, so only the window's
+    // own document runs them. A <head> in a document the page builds (DOMParser, XHR responseXML,
+    // createHTMLDocument) used to queue them again on the window: Speedometer's TodoMVC-ES5 parses
+    // each item with DOMParser and re-ran them ~800 times per iteration (~16% of its sync time).
+    if !doc.window().is_own_document(&doc) {
+        return;
+    }
     let userscripts = doc.window().userscripts().to_owned();
     if userscripts.is_empty() {
         return;
