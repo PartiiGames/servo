@@ -555,7 +555,17 @@ pub fn create_webrender_instance(
         Some(make_context) if is_software_gl_name(&device.get_capabilities().renderer_name) &&
             crate::renderer::partii_precompile::enabled() => {
             let mut entries = device.partii_warm_seed_new();
-            entries.extend(partii_rest);
+            if !crate::renderer::partii_precompile::seed_only() {
+                entries.extend(partii_rest);
+            }
+            if let Some(n) = crate::renderer::partii_precompile::max_entries() {
+                entries.truncate(n);
+            }
+            eprintln!(
+                "partii-wr-precompile: mode {}, {} entries",
+                std::env::var("PARTII_WR_PRECOMPILE").unwrap_or_else(|_| "all".into()),
+                entries.len()
+            );
             let indexed_quads = if options.enable_instancing { None } else { NonZeroUsize::new(max_primitive_instance_count) };
             crate::renderer::partii_precompile::PartiiPrecompile::start(
                 entries,
