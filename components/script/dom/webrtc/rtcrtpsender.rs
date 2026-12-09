@@ -60,6 +60,12 @@ impl RTCRtpSender {
     pub(crate) fn detach(&self) {
         self.pc.set(None);
     }
+
+    /// addTrack reusing this sender's transceiver: the track is set at once (the backend is
+    /// told by the caller).
+    pub(crate) fn set_track(&self, track: &MediaStreamTrack) {
+        self.track.set(Some(track));
+    }
 }
 
 impl RTCRtpSenderMethods<crate::DomTypeHolder> for RTCRtpSender {

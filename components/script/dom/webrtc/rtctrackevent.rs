@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::rust::HandleObject;
+use js::context::JSContext;
+use js::rust::{HandleObject, MutableHandleValue};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
@@ -13,6 +14,8 @@ use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::utils::to_frozen_array;
+use crate::dom::mediastream::MediaStream;
 use crate::dom::event::Event;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::rtcrtpreceiver::RTCRtpReceiver;
@@ -25,6 +28,7 @@ pub(crate) struct RTCTrackEvent {
     track: Dom<MediaStreamTrack>,
     receiver: Dom<RTCRtpReceiver>,
     transceiver: Dom<RTCRtpTransceiver>,
+    streams: Vec<Dom<MediaStream>>,
 }
 
 impl RTCTrackEvent {
@@ -32,12 +36,14 @@ impl RTCTrackEvent {
         track: &MediaStreamTrack,
         receiver: &RTCRtpReceiver,
         transceiver: &RTCRtpTransceiver,
+        streams: &[DomRoot<MediaStream>],
     ) -> RTCTrackEvent {
         RTCTrackEvent {
             event: Event::new_inherited(),
             track: Dom::from_ref(track),
             receiver: Dom::from_ref(receiver),
             transceiver: Dom::from_ref(transceiver),
+            streams: streams.iter().map(|s| Dom::from_ref(&**s)).collect(),
         }
     }
 
@@ -52,6 +58,9 @@ impl RTCTrackEvent {
         receiver: &RTCRtpReceiver,
         transceiver: &RTCRtpTransceiver,
     ) -> DomRoot<RTCTrackEvent> {
+        // The backend's track event: the track in one remote stream (its msid's stream).
+        let stream = MediaStream::new(cx, window.upcast());
+        stream.add_track(track);
         Self::new_with_proto(
             cx,
             window,
@@ -62,6 +71,7 @@ impl RTCTrackEvent {
             track,
             receiver,
             transceiver,
+            &[stream],
         )
     }
 
@@ -76,10 +86,11 @@ impl RTCTrackEvent {
         track: &MediaStreamTrack,
         receiver: &RTCRtpReceiver,
         transceiver: &RTCRtpTransceiver,
+        streams: &[DomRoot<MediaStream>],
     ) -> DomRoot<RTCTrackEvent> {
         let trackevent = reflect_dom_object_with_proto(
             cx,
-            Box::new(RTCTrackEvent::new_inherited(track, receiver, transceiver)),
+            Box::new(RTCTrackEvent::new_inherited(track, receiver, transceiver, streams)),
             window,
             proto,
         );
@@ -110,7 +121,14 @@ impl RTCTrackEventMethods<crate::DomTypeHolder> for RTCTrackEvent {
             &init.track,
             &init.receiver,
             &init.transceiver,
+            &init.streams,
         ))
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtctrackevent-streams>
+    fn Streams(&self, cx: &mut JSContext, retval: MutableHandleValue) {
+        let streams: Vec<DomRoot<MediaStream>> = self.streams.iter().map(|s| DomRoot::from_ref(&**s)).collect();
+        to_frozen_array(cx, streams.as_slice(), retval)
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtctrackevent-track>

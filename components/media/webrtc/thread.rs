@@ -117,6 +117,10 @@ impl WebRtcController {
             .sender
             .send(RtcThreadEvent::SetDirection(id, direction));
     }
+    /// The transceiver was made by addTrack (a remote offer may take it).
+    pub fn mark_add_track(&self, id: TransceiverId) {
+        let _ = self.sender.send(RtcThreadEvent::MarkAddTrack(id));
+    }
     pub fn stop_transceiver(&self, id: TransceiverId) {
         let _ = self.sender.send(RtcThreadEvent::StopTransceiver(id));
     }
@@ -178,6 +182,7 @@ pub enum RtcThreadEvent {
         MediaStreamId,
     ),
     SetDirection(TransceiverId, RtpDirection),
+    MarkAddTrack(TransceiverId),
     StopTransceiver(TransceiverId),
     ReplaceTrack(TransceiverId, Option<MediaStreamId>, ResultCallback<()>),
     GetStats(Box<dyn FnOnce(Vec<RtpStats>) + Send + 'static>),
@@ -238,6 +243,7 @@ pub fn handle_rtc_event(
             controller.add_transceiver(id, kind, dir, send, receiver, track)
         },
         RtcThreadEvent::SetDirection(id, dir) => controller.set_direction(id, dir),
+        RtcThreadEvent::MarkAddTrack(id) => controller.mark_add_track(id),
         RtcThreadEvent::StopTransceiver(id) => controller.stop_transceiver(id),
         RtcThreadEvent::ReplaceTrack(id, track, cb) => controller.replace_track(id, track, cb),
         RtcThreadEvent::GetStats(cb) => controller.get_stats(cb),

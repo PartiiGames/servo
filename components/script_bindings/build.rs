@@ -173,6 +173,7 @@ fn find_python() -> Command {
 fn build_incremental_gc_shim() {
     println!("cargo::rerun-if-changed=incremental_gc_shim.cpp");
     println!("cargo::rerun-if-changed=stencil_shim.cpp");
+    println!("cargo::rerun-if-changed=event_loop_shim.cpp");
     println!("cargo::rustc-check-cfg=cfg(partii_gc_shim)");
     if env::var("CARGO_CFG_WINDOWS").is_ok() {
         return;
@@ -234,7 +235,9 @@ fn build_incremental_gc_shim() {
         .define("STATIC_JS_API", None)
         .file("incremental_gc_shim.cpp")
         // Partii (startup cut 2): stencil encode / decode for the on-disk module stencil cache.
-        .file("stencil_shim.cpp");
+        .file("stencil_shim.cpp")
+        // Partii (waitasync): the event-loop dispatch with a delayed dispatch (event_loop_dispatch.rs).
+        .file("event_loop_shim.cpp");
     if debug {
         cc.define("JS_GC_ZEAL", None)
             .define("DEBUG", None)

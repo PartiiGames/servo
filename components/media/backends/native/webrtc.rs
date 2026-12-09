@@ -11,12 +11,22 @@
 //!
 //! Audio is Opus mono 48 kHz, 20 ms frames, through libopus: senders read their track from the
 //! live registry (live.rs), receivers push decoded PCM into the transceiver's receiver source.
-//! No trickle ICE: the local host candidates are in every description (jam voice sends no
-//! candidates separately). Video transceivers are refused for now.
+//! Local candidates are in every description; a server-reflexive one found later (STUN) is also
+//! trickled (onicecandidate). Remote candidates come in the description or trickled
+//! (addIceCandidate). Video transceivers are refused for now.
+//!
+//! No raw local IP ever reaches script (webrtc-mdns, 2026-12-08; Partii has kids on the platform):
+//! a host candidate goes out as a random `<uuid>.local` name (mdns.rs), as Chrome does, and the
+//! name is answered over mDNS so a peer on the same LAN still connects directly. Without mDNS
+//! (no responder, PARTII_WEBRTC_MDNS=0) no host candidate is published at all (fail closed): the
+//! host socket still sends ICE checks (the peer learns it as peer-reflexive), and a server-reflexive
+//! candidate is published when a STUN (or TURN) server is configured; it is never a private
+//! address. getStats has no candidate entries. `scrub_sdp` is the one gate every local
+//! description and trickled candidate passes. Remote `.local` candidates are resolved over mDNS.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,13 +37,15 @@ use servo_media_streams::live::{self, AudioFormat, AudioReader, AudioSource};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_webrtc::thread::InternalEvent;
 use servo_media_webrtc::{
-    BundlePolicy, DataChannelId, DataChannelInit, DataChannelMessage, DescriptionType,
+    BundlePolicy, DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage,
+    DataChannelState, DescriptionType,
     GatheringState, IceCandidate, IceConnectionState, PeerConnectionState, ResultCallback,
     RtpDirection, RtpStats, SdpType, SessionDescription, SignalingState, TransceiverId,
     TransceiverState, WebRtcController, WebRtcControllerBackend, WebRtcDataChannelResult,
     WebRtcError, WebRtcResult, WebRtcSignaller,
 };
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
@@ -184,29 +196,44 @@ enum Msg {
         MediaStreamId,
     ),
     SetDirection(TransceiverId, RtpDirection),
+    /// The transceiver was made by addTrack: a remote offer's new m-line of its kind may take it
+    /// (webrtc-pc "set the RTCSessionDescription", step: an addTrack transceiver with no mid).
+    FromAddTrack(TransceiverId),
     Stop(TransceiverId),
     ReplaceTrack(TransceiverId, Option<MediaStreamId>, ResultCallback<()>),
     Stats(Box<dyn FnOnce(Vec<RtpStats>) + Send>),
     AddStream(MediaStreamId),
+    /// A remote candidate (`candidate:…`, trickled or resolved from a `.local` name).
+    AddCandidate(String),
+    /// The configured ICE server's URL (the first one; RTCConfiguration.iceServers).
+    Stun(String),
+    /// That server's address, resolved off the peer thread.
+    StunServer(SocketAddr),
+    /// createDataChannel: the DOM's id (already returned to it) and the channel's parameters.
+    CreateChannel(DataChannelId, ChannelConfig),
+    ChannelSend(DataChannelId, DataChannelMessage),
+    ChannelClose(DataChannelId),
     Quit,
 }
 
 /// servo-media's controller backend: forwards everything to the peer's own thread.
 pub struct Str0mController {
     tx: Sender<Msg>,
-    /// Ids for data channels, which never open here (see `create_data_channel`).
-    next_dc: DataChannelId,
+    /// Data channel ids, shared with the peer thread (which numbers the remote ones).
+    next_dc: Arc<AtomicUsize>,
 }
 
 impl Str0mController {
     pub fn new(signaller: Box<dyn WebRtcSignaller>, controller: WebRtcController) -> Self {
         let (tx, rx) = mpsc::channel();
         let tx2 = tx.clone();
+        let next_dc = Arc::new(AtomicUsize::new(1));
+        let next_dc2 = next_dc.clone();
         thread::Builder::new()
             .name("PartiiRtc".to_owned())
-            .spawn(move || Peer::new(signaller, controller, tx2).run(rx))
+            .spawn(move || Peer::new(signaller, controller, tx2, next_dc2).run(rx))
             .expect("spawn the WebRTC thread");
-        Str0mController { tx, next_dc: 0 }
+        Str0mController { tx, next_dc }
     }
 
     fn send(&self, m: Msg) -> WebRtcResult {
@@ -218,10 +245,9 @@ impl Str0mController {
 
 impl WebRtcControllerBackend for Str0mController {
     fn configure(&mut self, stun_server: &str, _policy: BundlePolicy) -> WebRtcResult {
-        // Host candidates only: jam voice talks to an ICE-lite SFU, which needs no reflexive
-        // candidates from us. Every policy is max-bundle here.
-        debug!("webrtc: STUN server {stun_server} noted (host candidates only)");
-        Ok(())
+        // A server-reflexive candidate from it (the only published one when mDNS is unavailable).
+        // Every policy is max-bundle here.
+        self.send(Msg::Stun(stun_server.to_owned()))
     }
     fn set_remote_description(
         &mut self,
@@ -238,12 +264,8 @@ impl WebRtcControllerBackend for Str0mController {
         self.set_description(DescriptionType::Local, desc, Box::new(move |_| cb()))
     }
     fn add_ice_candidate(&mut self, candidate: IceCandidate) -> WebRtcResult {
-        // Candidates in the remote description are used; trickled ones are not (yet).
-        debug!(
-            "webrtc: ignoring trickled candidate {}",
-            candidate.candidate
-        );
-        Ok(())
+        // Trickled remote candidates (Chrome's and Safari's host ones are `.local` names).
+        self.send(Msg::AddCandidate(candidate.candidate))
     }
     fn create_offer(
         &mut self,
@@ -274,24 +296,26 @@ impl WebRtcControllerBackend for Str0mController {
     fn add_stream(&mut self, stream: &MediaStreamId) -> WebRtcResult {
         self.send(Msg::AddStream(*stream))
     }
-    // Data channels are not carried yet (str0m's SCTP is not wired in). A channel is created and simply never
-    // opens: readyState stays "connecting" until the page or the peer connection closes it, sends are dropped,
-    // and a remote m=application never fires ondatachannel. A page that needs one (partii-net's links) then
-    // keeps to its other path (the ws relay) instead of the page dying on an error it never expects here.
-    fn create_data_channel(&mut self, _: &DataChannelInit) -> WebRtcDataChannelResult {
-        self.next_dc += 1;
-        debug!("webrtc: data channel {} created (never opens: not supported yet)", self.next_dc);
-        Ok(self.next_dc)
+    // Data channels: str0m's SCTP (DCEP for in-band channels, out-of-band when negotiated). The id goes
+    // back to the DOM at once; the channel opens when SCTP is up (an m=application negotiated first).
+    fn create_data_channel(&mut self, init: &DataChannelInit) -> WebRtcDataChannelResult {
+        let id = self.next_dc.fetch_add(1, Ordering::Relaxed);
+        self.send(Msg::CreateChannel(id, channel_config(init)))?;
+        Ok(id)
     }
-    fn close_data_channel(&mut self, _: &DataChannelId) -> WebRtcResult {
-        Ok(())
+    fn close_data_channel(&mut self, id: &DataChannelId) -> WebRtcResult {
+        self.send(Msg::ChannelClose(*id))
     }
     fn send_data_channel_message(
         &mut self,
-        _: &DataChannelId,
-        _: &DataChannelMessage,
+        id: &DataChannelId,
+        message: &DataChannelMessage,
     ) -> WebRtcResult {
-        Ok(())
+        let m = match message {
+            DataChannelMessage::Text(t) => DataChannelMessage::Text(t.clone()),
+            DataChannelMessage::Binary(b) => DataChannelMessage::Binary(b.clone()),
+        };
+        self.send(Msg::ChannelSend(*id, m))
     }
     fn internal_event(&mut self, _: InternalEvent) -> WebRtcResult {
         Ok(())
@@ -319,6 +343,9 @@ impl WebRtcControllerBackend for Str0mController {
     }
     fn set_direction(&mut self, id: TransceiverId, direction: RtpDirection) -> WebRtcResult {
         self.send(Msg::SetDirection(id, direction))
+    }
+    fn mark_add_track(&mut self, id: TransceiverId) -> WebRtcResult {
+        self.send(Msg::FromAddTrack(id))
     }
     fn stop_transceiver(&mut self, id: TransceiverId) -> WebRtcResult {
         self.send(Msg::Stop(id))
@@ -434,6 +461,8 @@ struct Tr {
     stop_requested: bool,
     stopped: bool,
     added_by_remote: bool,
+    /// Made by addTrack (not addTransceiver): a remote offer may associate it.
+    from_add_track: bool,
     send: Option<SendSide>,
     encoder: Option<OpusEncoder>,
     samples_sent: u64,
@@ -468,6 +497,7 @@ impl Tr {
             stop_requested: false,
             stopped: false,
             added_by_remote: false,
+            from_add_track: false,
             send: None,
             encoder: None,
             samples_sent: 0,
@@ -531,6 +561,118 @@ fn receives(d: Option<RtpDirection>) -> bool {
 
 fn sends(d: Option<RtpDirection>) -> bool {
     matches!(d, Some(RtpDirection::SendRecv | RtpDirection::SendOnly))
+}
+
+/// RTCDataChannelInit as str0m's channel config (maxRetransmits wins over maxPacketLifeTime: the
+/// spec makes both an error, which the DOM checks).
+fn channel_config(init: &DataChannelInit) -> ChannelConfig {
+    ChannelConfig {
+        label: init.label.clone(),
+        ordered: init.ordered,
+        reliability: match (init.max_retransmits, init.max_packet_life_time) {
+            (Some(retransmits), _) => Reliability::MaxRetransmits { retransmits },
+            (None, Some(lifetime)) => Reliability::MaxPacketLifetime { lifetime },
+            (None, None) => Reliability::Reliable,
+        },
+        negotiated: if init.negotiated { init.id } else { None },
+        protocol: init.protocol.clone(),
+    }
+}
+
+/// A remote channel's parameters for the DOM (ondatachannel's channel).
+fn init_from_config(c: &ChannelConfig, stream_id: Option<u16>) -> DataChannelInit {
+    let (max_retransmits, max_packet_life_time) = match c.reliability {
+        Reliability::Reliable => (None, None),
+        Reliability::MaxRetransmits { retransmits } => (Some(retransmits), None),
+        Reliability::MaxPacketLifetime { lifetime } => (None, Some(lifetime)),
+    };
+    DataChannelInit {
+        label: c.label.clone(),
+        ordered: c.ordered,
+        max_packet_life_time,
+        max_retransmits,
+        protocol: c.protocol.clone(),
+        negotiated: c.negotiated.is_some(),
+        id: c.negotiated.or(stream_id),
+    }
+}
+
+/// One data channel: the DOM's id and, once str0m has it, str0m's.
+struct Chan {
+    dc: DataChannelId,
+    cid: Option<ChannelId>,
+    config: ChannelConfig,
+    open: bool,
+    /// Writes SCTP had no room for yet (sent first, in order, as it drains).
+    queued: std::collections::VecDeque<(bool, Vec<u8>)>,
+    /// The bufferedAmount the DOM was last told.
+    reported: usize,
+    /// Bytes taken from send() in all, and the total the DOM was last told.
+    accepted: u64,
+    reported_accepted: u64,
+}
+
+/// What both allow: sending only if both send, receiving only if both receive.
+fn intersect(a: Direction, b: Direction) -> Direction {
+    match (
+        a.is_sending() && b.is_sending(),
+        a.is_receiving() && b.is_receiving(),
+    ) {
+        (true, true) => Direction::SendRecv,
+        (true, false) => Direction::SendOnly,
+        (false, true) => Direction::RecvOnly,
+        (false, false) => Direction::Inactive,
+    }
+}
+
+/// The mids of a description's m-lines (a=mid:), in order.
+fn offer_mids(sdp: &str) -> Vec<Mid> {
+    sdp.lines()
+        .filter_map(|l| l.trim_end().strip_prefix("a=mid:"))
+        .map(|m| Mid::from(m.trim()))
+        .collect()
+}
+
+/// The description with each listed m-line's direction attribute set (by its a=mid:).
+fn set_sdp_directions(sdp: &str, dirs: &[(String, Direction)]) -> String {
+    let attr = |d: Direction| match d {
+        Direction::SendRecv => "a=sendrecv",
+        Direction::SendOnly => "a=sendonly",
+        Direction::RecvOnly => "a=recvonly",
+        Direction::Inactive => "a=inactive",
+    };
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = sdp.split(eol).collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with("m=") {
+            out.push(lines[i].to_owned());
+            i += 1;
+            continue;
+        }
+        let end = (i + 1..lines.len())
+            .find(|&j| lines[j].starts_with("m="))
+            .unwrap_or(lines.len());
+        let sec = &lines[i..end];
+        let mid = sec.iter().find_map(|l| l.strip_prefix("a=mid:"));
+        let want = mid.and_then(|m| dirs.iter().find(|(x, _)| x == m.trim()).map(|(_, d)| *d));
+        let is_dir = |l: &str| matches!(l, "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive");
+        match want {
+            Some(d) if sec.iter().any(|l| is_dir(l)) => {
+                out.extend(sec.iter().map(|l| if is_dir(l) { attr(d).to_owned() } else { (*l).to_owned() }))
+            },
+            Some(d) => {
+                // No direction line (sendrecv by default): add one after the m= line.
+                out.push(sec[0].to_owned());
+                out.push(attr(d).to_owned());
+                out.extend(sec[1..].iter().map(|l| (*l).to_owned()));
+            },
+            None => out.extend(sec.iter().map(|l| (*l).to_owned())),
+        }
+        i = end;
+    }
+    out.join(eol)
 }
 
 /// A remote track's source: decoded Opus, 48 kHz mono.
@@ -600,16 +742,149 @@ fn bind_udp(ip: IpAddr) -> Option<UdpSocket> {
     }
 }
 
+/// Server-reflexive gathering (one STUN binding request per IPv4 host socket).
+#[derive(Default)]
+struct Stun {
+    /// Outstanding transactions: id and the host socket (base) it went from.
+    txs: Vec<([u8; 12], SocketAddr)>,
+    server: Option<SocketAddr>,
+    sent_at: Option<Instant>,
+    retried: bool,
+    /// A server was configured and gathering isn't over yet.
+    active: bool,
+    /// setLocalDescription happened while gathering: "complete" goes out when it's over.
+    complete_pending: bool,
+}
+
+/// How long server-reflexive gathering may hold "complete" back.
+const STUN_WAIT: Duration = Duration::from_millis(1500);
+
+const STUN_MAGIC: u32 = 0x2112_A442;
+
+/// XOR-MAPPED-ADDRESS (or MAPPED-ADDRESS) of a STUN binding success response.
+fn stun_mapped_address(m: &[u8]) -> Option<SocketAddr> {
+    let len = u16::from_be_bytes([*m.get(2)?, *m.get(3)?]) as usize;
+    let body = m.get(20..20 + len)?;
+    let mut p = 0;
+    let mut plain = None;
+    while p + 4 <= body.len() {
+        let t = u16::from_be_bytes([body[p], body[p + 1]]);
+        let l = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+        let v = body.get(p + 4..p + 4 + l)?;
+        if (t == 0x0020 || t == 0x0001) && l >= 8 && v[1] == 0x01 {
+            let mut port = u16::from_be_bytes([v[2], v[3]]);
+            let mut ip = [v[4], v[5], v[6], v[7]];
+            if t == 0x0020 {
+                port ^= (STUN_MAGIC >> 16) as u16;
+                for (b, k) in ip.iter_mut().zip(STUN_MAGIC.to_be_bytes()) {
+                    *b ^= k;
+                }
+                return Some(SocketAddr::from((ip, port)));
+            }
+            plain = Some(SocketAddr::from((ip, port)));
+        }
+        p += 4 + l.div_ceil(4) * 4;
+    }
+    plain
+}
+
+/// A remote description without its `.local` candidate lines (str0m can't parse a name), and
+/// those lines (resolved and added after the description).
+fn split_mdns_candidates(sdp: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(sdp.len());
+    let mut named = vec![];
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some(c) = body.strip_prefix("a=") &&
+            c.starts_with("candidate:") &&
+            c.split_ascii_whitespace().nth(4).is_some_and(crate::mdns::is_mdns_name)
+        {
+            named.push(c.to_owned());
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, named)
+}
+
+/// [`Peer::scrub_sdp`] with the host addresses and their names given (tests call it directly).
+fn scrub_sdp_with(sdp: &str, hosts: &[(IpAddr, Option<&str>)]) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let end = &line[body.len()..];
+        let Some(c) = body.strip_prefix("a=").filter(|c| c.starts_with("candidate:")) else {
+            out.push_str(line);
+            continue;
+        };
+        let mut t: Vec<String> = c.split_ascii_whitespace().map(str::to_owned).collect();
+        if t.len() < 8 {
+            continue;
+        }
+        let addr = t[4].parse::<IpAddr>().ok();
+        let kind = t[7].to_ascii_lowercase();
+        if kind == "host" {
+            // Our host address: its name, or nothing. Any other raw host address: nothing.
+            match addr.and_then(|a| hosts.iter().find(|(ip, _)| *ip == a)) {
+                Some((_, Some(name))) => t[4] = (*name).to_owned(),
+                _ => continue,
+            }
+        } else {
+            if addr.is_some_and(|a| hosts.iter().any(|(ip, _)| *ip == a)) {
+                continue;
+            }
+            // The related address (the host one, for srflx) is never shown.
+            if let Some(i) = t.iter().position(|x| x == "raddr") &&
+                i + 3 < t.len() &&
+                t[i + 2] == "rport"
+            {
+                t[i + 1] = "0.0.0.0".to_owned();
+                t[i + 3] = "0".to_owned();
+            }
+        }
+        out.push_str("a=");
+        out.push_str(&t.join(" "));
+        out.push_str(end);
+    }
+    out
+}
+
 struct Peer {
     rtc: Rtc,
     signaller: Box<dyn WebRtcSignaller>,
     controller: WebRtcController,
+    /// This peer's own channel (results of work done off its thread come back here).
+    tx: Sender<Msg>,
     sockets: Vec<(SocketAddr, UdpSocket)>,
+    /// Candidate type ("host", "srflx", ...) by address, local and remote: getStats reports the
+    /// selected pair's types (never its addresses). partii-net reads them for its network stats.
+    local_types: Vec<(SocketAddr, &'static str)>,
+    remote_types: Vec<(SocketAddr, &'static str)>,
+    /// The selected pair from str0m's PeerStats: local, remote, current RTT.
+    selected: Option<(SocketAddr, SocketAddr, Option<Duration>)>,
+    /// The last accepted packet's (local, remote): the pair in use before the first PeerStats
+    /// (partii-net reads getStats once, as its channel opens).
+    last_pair: Option<(SocketAddr, SocketAddr)>,
+    /// Each host address's published mDNS name; None: not published (fail closed).
+    host_names: Vec<(IpAddr, Option<crate::mdns::Name>)>,
+    stun: Stun,
     stop_sockets: Arc<AtomicBool>,
     trs: Vec<Tr>,
+    chans: Vec<Chan>,
+    next_dc: Arc<AtomicUsize>,
+    /// An m=application is in the session (negotiated, or in our applied local offer): new
+    /// channels go straight to str0m; before that, the next offer adds them.
+    has_app: bool,
+    /// Channels whose ids came from the pending offer (undone if it is replaced or rolled back).
+    pending_chans: Vec<DataChannelId>,
     pending: Option<(SdpPendingOffer, Vec<(TransceiverId, Mid)>)>,
     last_local: Option<SessionDescription>,
     answer: Option<String>,
+    /// The remote offer's mids with the direction the offer allows us (its own, inverted): the
+    /// answer's direction for each is that intersected with the transceiver's direction, worked
+    /// out again at createAnswer and setLocalDescription so direction/replaceTrack/addTrack after
+    /// setRemoteDescription count, as in browsers.
+    offered: Vec<(Mid, Direction)>,
     /// G7: warned once that a remote description gave str0m no candidate (ICE can't pair).
     warned_no_remote_candidates: bool,
     signaling: SignalingState,
@@ -645,21 +920,36 @@ impl Peer {
         signaller: Box<dyn WebRtcSignaller>,
         controller: WebRtcController,
         tx: Sender<Msg>,
+        next_dc: Arc<AtomicUsize>,
     ) -> Peer {
         let rtc = RtcConfig::new()
             .clear_codecs()
             .enable_opus(true, false)
+            // PeerStats (the selected candidate pair) for getStats.
+            .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
         let mut peer = Peer {
             rtc,
             signaller,
             controller,
+            tx: tx.clone(),
             sockets: vec![],
+            local_types: vec![],
+            remote_types: vec![],
+            selected: None,
+            last_pair: None,
+            host_names: vec![],
+            stun: Stun::default(),
             stop_sockets: Arc::new(AtomicBool::new(false)),
             trs: vec![],
+            chans: vec![],
+            next_dc,
+            has_app: false,
+            pending_chans: vec![],
             pending: None,
             last_local: None,
             answer: None,
+            offered: vec![],
             warned_no_remote_candidates: false,
             signaling: SignalingState::Stable,
             pc_state: PeerConnectionState::New,
@@ -690,7 +980,15 @@ impl Peer {
                 continue;
             };
             let added = peer.rtc.add_local_candidate(c).is_some();
-            rtc_dbg!("local candidate {addr} (added: {added})");
+            peer.local_types.push((addr, "host"));
+            let name = crate::mdns::register(addr.ip());
+            rtc_dbg!(
+                "local candidate {addr} (added: {added}) published as {}",
+                name.as_ref().map_or("nothing (no mDNS)", |n| n.as_str())
+            );
+            if !peer.host_names.iter().any(|(ip, _)| *ip == addr.ip()) {
+                peer.host_names.push((addr.ip(), name));
+            }
             peer.drain();
             let _ = reader.set_read_timeout(Some(Duration::from_millis(250)));
             let tx = tx.clone();
@@ -753,6 +1051,8 @@ impl Peer {
             }
             next = self.drain();
             self.send_audio();
+            self.flush_channels();
+            self.report_buffered();
             self.check_liveness();
             if rtc_debug() && now.duration_since(self.last_dbg) >= Duration::from_secs(2) {
                 self.last_dbg = now;
@@ -829,30 +1129,9 @@ impl Peer {
                 self.dtls_connected = true;
                 self.update_pc_state();
             },
-            Event::MediaAdded(m) => {
-                if self.trs.iter().any(|t| t.mid == Some(m.mid)) {
-                    return;
-                }
-                if m.kind != MediaKind::Audio {
-                    warn!("webrtc: remote {:?} m-line {} not supported", m.kind, m.mid);
-                }
-                let (track, src) = remote_source();
-                let mut t = Tr::new(
-                    TransceiverId::new(),
-                    if m.kind == MediaKind::Audio {
-                        MediaStreamType::Audio
-                    } else {
-                        MediaStreamType::Video
-                    },
-                    RtpDirection::RecvOnly,
-                    src,
-                    track,
-                );
-                t.mid = Some(m.mid);
-                t.negotiated = true;
-                t.added_by_remote = true;
-                self.trs.push(t);
-            },
+            // str0m tells of a remote m-line only once SRTP is up; we associate them when the
+            // offer is applied (associate_remote_media), so this is a no-op for those.
+            Event::MediaAdded(m) => self.associate_remote_media(m.mid, m.kind),
             Event::MediaData(d) => {
                 let decoded = &mut self.decoded;
                 let Some(t) = self.trs.iter_mut().find(|t| t.mid == Some(d.mid)) else {
@@ -883,6 +1162,49 @@ impl Peer {
                     t.recv.push(pcm, d.network_time);
                 }
             },
+            Event::ChannelOpen(cid, label) => self.channel_open(cid, label),
+            Event::ChannelData(d) => {
+                if let Some(c) = self.chans.iter().find(|c| c.cid == Some(d.id)) {
+                    let m = if d.binary {
+                        DataChannelMessage::Binary(d.data)
+                    } else {
+                        DataChannelMessage::Text(String::from_utf8_lossy(&d.data).into_owned())
+                    };
+                    let dc = c.dc;
+                    self.dc_event(dc, DataChannelEvent::OnMessage(m));
+                }
+            },
+            Event::ChannelClose(cid) => {
+                if let Some(i) = self.chans.iter().position(|c| c.cid == Some(cid)) {
+                    let c = self.chans.remove(i);
+                    rtc_dbg!("data channel {} ({}) closed", c.dc, c.config.label);
+                    self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                    self.dc_event(c.dc, DataChannelEvent::Close);
+                }
+            },
+            Event::ChannelBufferedAmountLow(_) => self.flush_channels(),
+            Event::PeerStats(s) => {
+                self.selected = s
+                    .selected_candidate_pair
+                    .map(|p| (p.local.addr, p.remote.addr, p.current_round_trip_time));
+            },
+            Event::Closed => {
+                // The peer closed (DTLS close_notify, or the SCTP association went): every channel still
+                // open fails with sctp-failure, then closes (webrtc-pc "transport closed with an error").
+                rtc_dbg!("remote closed the connection ({} channels open)", self.chans.len());
+                for c in std::mem::take(&mut self.chans) {
+                    if c.open {
+                        self.dc_event(
+                            c.dc,
+                            DataChannelEvent::Error(WebRtcError::Backend(
+                                "sctp-failure: the peer closed the connection".into(),
+                            )),
+                        );
+                    }
+                    self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                    self.dc_event(c.dc, DataChannelEvent::Close);
+                }
+            },
             Event::MediaChanged(c) => {
                 if let Some(t) = self.trs.iter_mut().find(|t| t.mid == Some(c.mid)) {
                     t.current = Some(from_str0m(c.direction));
@@ -890,6 +1212,185 @@ impl Peer {
             },
             _ => {},
         }
+    }
+
+    fn dc_event(&self, dc: DataChannelId, e: DataChannelEvent) {
+        self.signaller.on_data_channel_event(dc, e, &self.controller);
+    }
+
+    /// createDataChannel: straight to str0m when the session has an m=application, else the next
+    /// offer carries it (negotiationneeded, as browsers do for the first channel).
+    fn create_channel(&mut self, dc: DataChannelId, config: ChannelConfig) {
+        if let Some(n) = config.negotiated {
+            let taken = self.chans.iter().any(|c| c.config.negotiated == Some(n));
+            if taken {
+                self.dc_event(dc, DataChannelEvent::Error(WebRtcError::Backend(format!(
+                    "OperationError: data channel id {n} is in use"
+                ))));
+                self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                self.dc_event(dc, DataChannelEvent::Close);
+                return;
+            }
+        }
+        let cid = self
+            .has_app
+            .then(|| self.rtc.direct_api().create_data_channel(config.clone()));
+        rtc_dbg!("data channel {dc} ({}) created, str0m id {cid:?}", config.label);
+        self.chans.push(Chan {
+            dc,
+            cid,
+            config,
+            open: false,
+            queued: Default::default(),
+            reported: 0,
+            accepted: 0,
+            reported_accepted: 0,
+        });
+        if cid.is_none() && self.chans.iter().filter(|c| c.cid.is_none()).count() == 1 {
+            self.signaller.on_negotiation_needed(&self.controller);
+        }
+    }
+
+    /// A channel opened: ours (by str0m id) or one the remote made (ondatachannel first).
+    fn channel_open(&mut self, cid: ChannelId, label: String) {
+        let dc = match self.chans.iter_mut().find(|c| c.cid == Some(cid)) {
+            Some(c) => {
+                c.open = true;
+                c.dc
+            },
+            None => {
+                let config = self
+                    .rtc
+                    .channel(cid)
+                    .and_then(|c| c.config().cloned())
+                    .unwrap_or(ChannelConfig {
+                        label,
+                        ..Default::default()
+                    });
+                let dc = self.next_dc.fetch_add(1, Ordering::Relaxed);
+                let init = init_from_config(&config, None);
+                self.chans.push(Chan {
+                    dc,
+                    cid: Some(cid),
+                    config,
+                    open: true,
+                    queued: Default::default(),
+                    reported: 0,
+                    accepted: 0,
+                    reported_accepted: 0,
+                });
+                self.dc_event(dc, DataChannelEvent::NewRemote(init));
+                dc
+            },
+        };
+        rtc_dbg!("data channel {dc} open (str0m id {cid:?})");
+        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Open));
+        self.dc_event(dc, DataChannelEvent::Open);
+        self.flush_channels();
+    }
+
+    /// Queued writes, in order per channel, as far as SCTP takes them.
+    fn flush_channels(&mut self) {
+        for c in &mut self.chans {
+            let Some(cid) = c.cid else { continue };
+            while let Some((binary, data)) = c.queued.front() {
+                let Some(mut ch) = self.rtc.channel(cid) else {
+                    break;
+                };
+                match ch.write(*binary, data) {
+                    Ok(true) => {
+                        c.queued.pop_front();
+                    },
+                    Ok(false) => break,
+                    Err(e) => {
+                        warn!("webrtc: data channel {} write: {e:?}", c.dc);
+                        c.queued.pop_front();
+                    },
+                }
+            }
+        }
+    }
+
+    /// bufferedAmount for each open channel whose amount changed (queued here + in SCTP).
+    fn report_buffered(&mut self) {
+        let mut out = vec![];
+        for c in &mut self.chans {
+            let sctp = c
+                .cid
+                .filter(|_| c.open)
+                .and_then(|cid| self.rtc.channel(cid))
+                .map_or(0, |mut ch| ch.buffered_amount());
+            let n = sctp + c.queued.iter().map(|(_, d)| d.len()).sum::<usize>();
+            if n != c.reported || c.accepted != c.reported_accepted {
+                c.reported = n;
+                c.reported_accepted = c.accepted;
+                out.push((c.dc, n, c.accepted));
+            }
+        }
+        for (dc, queued, accepted) in out {
+            self.dc_event(dc, DataChannelEvent::BufferedAmount { queued, accepted });
+        }
+    }
+
+    /// The pending offer that gave these channels their str0m ids is gone: the next offer adds them.
+    fn undo_pending_chans(&mut self) {
+        for dc in std::mem::take(&mut self.pending_chans) {
+            if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc) {
+                c.cid = None;
+            }
+        }
+    }
+
+    /// The session now has an m=application: channels made before it get their str0m ids.
+    fn app_ready(&mut self) {
+        if self.has_app {
+            return;
+        }
+        self.has_app = true;
+        for c in &mut self.chans {
+            if c.cid.is_none() {
+                c.cid = Some(self.rtc.direct_api().create_data_channel(c.config.clone()));
+            }
+        }
+    }
+
+    /// A remote m-line gets its transceiver: an addTrack one of its kind with no mid yet
+    /// (webrtc-pc; Chrome and Firefox do the same), else a new recvonly one. Done when the remote
+    /// offer is applied, so the answer, currentDirection and ontrack see it at once: waiting for
+    /// str0m's MediaAdded (only after DTLS) left a transceiver with no current direction, which
+    /// never sent.
+    fn associate_remote_media(&mut self, mid: Mid, kind: MediaKind) {
+        if self.trs.iter().any(|t| t.mid == Some(mid)) {
+            return;
+        }
+        if kind != MediaKind::Audio {
+            warn!("webrtc: remote {kind:?} m-line {mid} not supported");
+        }
+        let kind = if kind == MediaKind::Audio {
+            MediaStreamType::Audio
+        } else {
+            MediaStreamType::Video
+        };
+        if let Some(t) = self.trs.iter_mut().find(|t| {
+            t.from_add_track &&
+                t.mid.is_none() &&
+                !t.negotiated &&
+                !t.stopped &&
+                !t.stop_requested &&
+                t.kind == kind
+        }) {
+            rtc_dbg!("m-line {mid}: addTrack transceiver {}", t.id.0);
+            t.mid = Some(mid);
+            t.negotiated = true;
+            return;
+        }
+        let (track, src) = remote_source();
+        let mut t = Tr::new(TransceiverId::new(), kind, RtpDirection::RecvOnly, src, track);
+        rtc_dbg!("m-line {mid}: new recvonly transceiver {}", t.id.0);
+        t.mid = Some(mid);
+        t.negotiated = true;
+        t.added_by_remote = true;
+        self.trs.push(t);
     }
 
     fn update_pc_state(&mut self) {
@@ -900,7 +1401,7 @@ impl Peer {
         } else if self.disconnected_at.is_some() && self.dtls_connected {
             PeerConnectionState::Disconnected
         } else if self.pc_state == PeerConnectionState::New && !self.ice_connected {
-            if self.trs.iter().any(|t| t.negotiated) {
+            if self.has_app || self.trs.iter().any(|t| t.negotiated) {
                 PeerConnectionState::Connecting
             } else {
                 PeerConnectionState::New
@@ -919,6 +1420,7 @@ impl Peer {
     /// Disconnected for 15 s, or str0m gave up: failed. Receivers with no packets for 1 s mute.
     fn check_liveness(&mut self) {
         let now = Instant::now();
+        self.stun_tick(now);
         if self.pc_state != PeerConnectionState::Failed
             && (self
                 .disconnected_at
@@ -1067,6 +1569,9 @@ impl Peer {
                 destination,
                 at,
             } => {
+                if self.stun_response(&data, source, destination) {
+                    return;
+                }
                 let Ok(contents) = data.as_slice().try_into() else {
                     return;
                 };
@@ -1082,6 +1587,7 @@ impl Peer {
                 self.n_in += 1;
                 if self.rtc.accepts(&input) {
                     self.n_accepted += 1;
+                    self.last_pair = Some((destination, source));
                     if let Err(e) = self.rtc.handle_input(input) {
                         rtc_dbg!("input from {source}: {e:?}");
                         debug!("webrtc: input: {e:?}");
@@ -1094,8 +1600,7 @@ impl Peer {
                 let r = if ty == SdpType::Offer {
                     self.create_offer()
                 } else {
-                    self.answer
-                        .clone()
+                    self.make_answer()
                         .map(|sdp| SessionDescription {
                             type_: SdpType::Answer,
                             sdp,
@@ -1120,6 +1625,11 @@ impl Peer {
             Msg::SetDirection(id, d) => {
                 if let Some(t) = self.trs.iter_mut().find(|t| t.id == id) {
                     t.direction = d;
+                }
+            },
+            Msg::FromAddTrack(id) => {
+                if let Some(t) = self.trs.iter_mut().find(|t| t.id == id) {
+                    t.from_add_track = true;
                 }
             },
             Msg::Stop(id) => {
@@ -1172,9 +1682,252 @@ impl Peer {
                 self.trs.push(t);
                 self.signaller.on_negotiation_needed(&self.controller);
             },
+            Msg::AddCandidate(line) => self.add_remote_candidate(&line),
+            Msg::Stun(url) => self.start_stun(&url),
+            Msg::StunServer(addr) => {
+                self.stun.server = Some(addr);
+                self.send_stun();
+            },
+            Msg::CreateChannel(dc, config) => self.create_channel(dc, config),
+            Msg::ChannelSend(dc, m) => {
+                let (binary, data) = match m {
+                    DataChannelMessage::Text(t) => (false, t.into_bytes()),
+                    DataChannelMessage::Binary(b) => (true, b),
+                };
+                if let Some(c) = self.chans.iter_mut().find(|c| c.dc == dc) {
+                    // Counted even when not open (dropped): the DOM counted it in bufferedAmount.
+                    c.accepted += data.len() as u64;
+                    if c.open {
+                        c.queued.push_back((binary, data));
+                    }
+                }
+                self.flush_channels();
+            },
+            Msg::ChannelClose(dc) => {
+                let Some(i) = self.chans.iter().position(|c| c.dc == dc) else {
+                    return;
+                };
+                match self.chans[i].cid {
+                    Some(cid) if self.chans[i].open => {
+                        // str0m sends the stream reset; ChannelClose finishes it.
+                        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closing));
+                        self.rtc.direct_api().close_data_channel(cid);
+                    },
+                    _ => {
+                        self.chans.remove(i);
+                        self.dc_event(dc, DataChannelEvent::StateChange(DataChannelState::Closed));
+                        self.dc_event(dc, DataChannelEvent::Close);
+                    },
+                }
+            },
             Msg::Quit => self.closed = true,
         }
         self.drain();
+    }
+
+    /// What script (and through it the signalling) may see of a local description or candidate:
+    /// each host candidate's address replaced by its mDNS name, or the line dropped when it has
+    /// none (fail closed); a reflexive or relayed candidate's related address as 0.0.0.0 0. Any
+    /// other candidate line that names one of our host addresses is dropped too.
+    fn scrub_sdp(&self, sdp: &str) -> String {
+        scrub_sdp_with(sdp, &self.host_names.iter().map(|(ip, n)| (*ip, n.as_ref().map(|n| n.as_str()))).collect::<Vec<_>>())
+    }
+
+    /// A remote candidate, trickled or from a description: a `.local` name is resolved over
+    /// mDNS off this thread (it comes back as an address); an address goes to ICE.
+    fn add_remote_candidate(&mut self, line: &str) {
+        let line = line.trim();
+        let body = line.strip_prefix("a=").unwrap_or(line);
+        if body.is_empty() || !body.starts_with("candidate:") && body.split_ascii_whitespace().count() < 8 {
+            // An end-of-candidates marker (empty) or not a candidate.
+            return;
+        }
+        let toks: Vec<&str> = body.split_ascii_whitespace().collect();
+        if let Some(host) = toks.get(4) &&
+            crate::mdns::is_mdns_name(host)
+        {
+            let (host, body, tx) = ((*host).to_owned(), body.to_owned(), self.tx.clone());
+            let _ = thread::Builder::new()
+                .name("PartiiMdnsQuery".to_owned())
+                .spawn(move || match crate::mdns::resolve(&host, Duration::from_secs(5)) {
+                    Some(ip) => {
+                        let mut t: Vec<String> = body.split_ascii_whitespace().map(str::to_owned).collect();
+                        t[4] = ip.to_string();
+                        let _ = tx.send(Msg::AddCandidate(t.join(" ")));
+                    },
+                    None => debug!("webrtc: remote candidate name {host} not resolved"),
+                });
+            return;
+        }
+        let Some(n) = crate::sdp_norm::normalize_candidate_line(body) else {
+            debug!("webrtc: remote candidate not understood: {body}");
+            return;
+        };
+        match Candidate::from_sdp_string(&n) {
+            Ok(c) => {
+                rtc_dbg!("remote candidate {}", c.addr());
+                self.note_remote_type(c.addr(), &n);
+                self.rtc.add_remote_candidate(c);
+            },
+            Err(e) => debug!("webrtc: remote candidate {n}: {e:?}"),
+        }
+    }
+
+    /// The first ICE server's host and port (`stun:`, `turn:`; UDP), resolved off this thread.
+    fn start_stun(&mut self, url: &str) {
+        let u = url.trim();
+        let Some(rest) = u
+            .strip_prefix("stun:")
+            .or_else(|| u.strip_prefix("turn:"))
+            .map(|r| r.trim_start_matches("//"))
+        else {
+            debug!("webrtc: ICE server {u} not used for STUN");
+            return;
+        };
+        let rest = rest.split('?').next().unwrap_or(rest);
+        let hostport = if rest.starts_with('[') || rest.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+            rest.to_owned()
+        } else {
+            format!("{rest}:3478")
+        };
+        if !self.sockets.iter().any(|(a, _)| a.is_ipv4()) {
+            return;
+        }
+        self.stun.active = true;
+        self.stun.sent_at = Some(Instant::now());
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("PartiiStunDns".to_owned())
+            .spawn(move || {
+                use std::net::ToSocketAddrs;
+                match hostport.to_socket_addrs() {
+                    Ok(mut it) => {
+                        if let Some(a) = it.find(|a| a.is_ipv4()) {
+                            let _ = tx.send(Msg::StunServer(a));
+                        }
+                    },
+                    Err(e) => debug!("webrtc: STUN server {hostport}: {e}"),
+                }
+            });
+    }
+
+    /// A binding request to the STUN server from each IPv4 host socket (not loopback).
+    fn send_stun(&mut self) {
+        let Some(server) = self.stun.server else {
+            return;
+        };
+        self.stun.txs.clear();
+        self.stun.sent_at = Some(Instant::now());
+        for (addr, sock) in &self.sockets {
+            if !addr.is_ipv4() || addr.ip().is_loopback() {
+                continue;
+            }
+            let id: [u8; 12] = uuid::Uuid::new_v4().as_bytes()[..12].try_into().unwrap();
+            let mut m = Vec::with_capacity(20);
+            m.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+            m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+            m.extend_from_slice(&id);
+            if sock.send_to(&m, server).is_ok() {
+                self.stun.txs.push((id, *addr));
+            }
+        }
+    }
+
+    /// A STUN binding response to one of our requests: a server-reflexive candidate (never a
+    /// private or host address). True when the packet was ours (str0m doesn't see it).
+    fn stun_response(&mut self, data: &[u8], _source: SocketAddr, destination: SocketAddr) -> bool {
+        if self.stun.txs.is_empty() || data.len() < 20 || data[0..2] != [0x01, 0x01] {
+            return false;
+        }
+        let Some(i) = self.stun.txs.iter().position(|(id, base)| data[8..20] == id[..] && *base == destination) else {
+            return false;
+        };
+        let (_, base) = self.stun.txs.remove(i);
+        if let Some(mapped) = stun_mapped_address(data) {
+            let private = match mapped.ip() {
+                IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64,
+                IpAddr::V6(_) => true,
+            };
+            let is_host = self.host_names.iter().any(|(ip, _)| *ip == mapped.ip());
+            if private || is_host {
+                rtc_dbg!("srflx {mapped} not published (private or a host address)");
+            } else if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp") {
+                let line = c.to_sdp_string();
+                if self.rtc.add_local_candidate(c).is_some() {
+                    self.local_types.push((mapped, "srflx"));
+                    rtc_dbg!("srflx candidate {mapped} (base {base})");
+                    // A description already went out: trickle it.
+                    if self.last_local.is_some() {
+                        let scrubbed = self.scrub_sdp(&format!("a={line}\r\n"));
+                        if let Some(l) = scrubbed.lines().next().and_then(|l| l.strip_prefix("a=")) {
+                            self.signaller.on_ice_candidate(
+                                &self.controller,
+                                IceCandidate {
+                                    sdp_mline_index: 0,
+                                    candidate: l.to_owned(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if self.stun.txs.is_empty() {
+            self.stun_done();
+        }
+        true
+    }
+
+    fn stun_tick(&mut self, now: Instant) {
+        if !self.stun.active {
+            return;
+        }
+        let Some(t) = self.stun.sent_at else {
+            return;
+        };
+        if now - t >= STUN_WAIT {
+            self.stun.txs.clear();
+            self.stun_done();
+        } else if !self.stun.retried && self.stun.server.is_some() && now - t >= Duration::from_millis(500) {
+            // One retransmission (UDP), with the same deadline.
+            self.stun.retried = true;
+            let ids = std::mem::take(&mut self.stun.txs);
+            let server = self.stun.server.unwrap();
+            for (id, base) in ids {
+                if let Some((_, sock)) = self.sockets.iter().find(|(a, _)| *a == base) {
+                    let mut m = Vec::with_capacity(20);
+                    m.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+                    m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+                    m.extend_from_slice(&id);
+                    let _ = sock.send_to(&m, server);
+                }
+                self.stun.txs.push((id, base));
+            }
+            self.stun.sent_at = Some(t);
+        }
+    }
+
+    fn stun_done(&mut self) {
+        if !self.stun.active {
+            return;
+        }
+        self.stun.active = false;
+        if std::mem::take(&mut self.stun.complete_pending) && !self.closed {
+            self.signaller
+                .update_gathering_state(GatheringState::Complete);
+        }
+    }
+
+    /// Gathering is over at setLocalDescription, unless a STUN request is still out.
+    fn gathering_complete(&mut self) {
+        if self.stun.active {
+            self.stun.complete_pending = true;
+            self.signaller
+                .update_gathering_state(GatheringState::Gathering);
+        } else {
+            self.signaller
+                .update_gathering_state(GatheringState::Complete);
+        }
     }
 
     fn create_offer(&mut self) -> Result<SessionDescription, String> {
@@ -1185,8 +1938,19 @@ impl Peer {
                     t.mid = None;
                 }
             }
+            self.undo_pending_chans();
         }
         let mut api = self.rtc.sdp_api();
+        // Channels made before the session had an m=application: this offer adds it (str0m adds the
+        // m-line with the first one).
+        if !self.has_app {
+            for c in &mut self.chans {
+                if c.cid.is_none() {
+                    c.cid = Some(api.add_channel_with_config(c.config.clone()));
+                    self.pending_chans.push(c.dc);
+                }
+            }
+        }
         let mut added = vec![];
         for t in &mut self.trs {
             if t.stopped || t.kind != MediaStreamType::Audio {
@@ -1221,7 +1985,7 @@ impl Peer {
                 self.pending = Some((pending, added));
                 Ok(SessionDescription {
                     type_: SdpType::Offer,
-                    sdp: offer.to_sdp_string(),
+                    sdp: self.scrub_sdp(&offer.to_sdp_string()),
                 })
             },
             None => self
@@ -1252,21 +2016,20 @@ impl Peer {
                 }
                 self.last_local = Some(desc);
                 self.set_signaling(SignalingState::HaveLocalOffer);
-                self.signaller
-                    .update_gathering_state(GatheringState::Complete);
+                self.gathering_complete();
                 self.report(&[]);
                 Ok(())
             },
             (DescriptionType::Local, SdpType::Answer) => {
-                if self.answer.is_none() {
+                if self.make_answer().is_none() {
                     return Err("InvalidStateError: no remote offer".into());
                 }
                 self.last_local = Some(desc);
+                self.offered.clear();
                 self.answer = None;
                 let fire = self.refresh_directions();
                 self.set_signaling(SignalingState::Stable);
-                self.signaller
-                    .update_gathering_state(GatheringState::Complete);
+                self.gathering_complete();
                 self.report(&fire);
                 Ok(())
             },
@@ -1276,15 +2039,24 @@ impl Peer {
                     return Err("InvalidStateError: no local offer".into());
                 };
                 // Candidate lines in the shape str0m parses (sdp_norm.rs: Calls' were dropped silently).
-                let sdp = crate::sdp_norm::normalize_sdp(&desc.sdp);
+                let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                self.note_sdp_types(&sdp);
+                let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let answer = SdpAnswer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
-                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(answer), "answer");
+                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(answer) + named.len(), "answer");
                 let r = self.rtc.sdp_api().accept_answer(pending, answer);
                 if let Err(e) = r {
                     rtc_dbg!("accept_answer: {e:?}");
                     self.drain();
                     return Err(format!("OperationError: {e:?}"));
+                }
+                for line in named {
+                    self.add_remote_candidate(&line);
+                }
+                if !self.pending_chans.is_empty() || sdp.contains("m=application") {
+                    self.pending_chans.clear();
+                    self.app_ready();
                 }
                 for t in &mut self.trs {
                     if added.iter().any(|(id, _)| *id == t.id) {
@@ -1302,10 +2074,12 @@ impl Peer {
             },
             (DescriptionType::Remote, SdpType::Offer) => {
                 rtc_dbg!("remote offer: {}", sdp_ice_lines(&desc.sdp));
-                let sdp = crate::sdp_norm::normalize_sdp(&desc.sdp);
+                let (sdp, named) = split_mdns_candidates(&desc.sdp);
+                self.note_sdp_types(&sdp);
+                let sdp = crate::sdp_norm::normalize_sdp(&sdp);
                 let offer = SdpOffer::from_sdp_string(&sdp)
                     .map_err(|e| format!("OperationError: {e:?}"))?;
-                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(offer), "offer");
+                self.warn_no_remote_candidates(&sdp, crate::sdp_parsed_candidates!(offer) + named.len(), "offer");
                 // A remote offer rolls back an unanswered local one.
                 if let Some((_, added)) = self.pending.take() {
                     for t in &mut self.trs {
@@ -1313,11 +2087,27 @@ impl Peer {
                             t.mid = None;
                         }
                     }
+                    self.undo_pending_chans();
                 }
                 let answer = self.rtc.sdp_api().accept_offer(offer);
                 self.drain();
                 let answer = answer.map_err(|e| format!("OperationError: {e:?}"))?;
+                for line in named {
+                    self.add_remote_candidate(&line);
+                }
+                if sdp.contains("m=application") {
+                    self.app_ready();
+                }
+                self.offered.clear();
+                for mid in offer_mids(&sdp) {
+                    let Some((d, kind)) = self.rtc.media(mid).map(|m| (m.direction(), m.kind())) else {
+                        continue;
+                    };
+                    self.associate_remote_media(mid, kind);
+                    self.offered.push((mid, d));
+                }
                 self.answer = Some(answer.to_sdp_string());
+                self.make_answer();
                 self.set_signaling(SignalingState::HaveRemoteOffer);
                 // New m-lines are known now (MediaAdded): ontrack fires for them before the
                 // promise resolves, as in browsers.
@@ -1326,13 +2116,129 @@ impl Peer {
                 Ok(())
             },
             (_, SdpType::Rollback) => {
-                self.pending = None;
+                if self.pending.take().is_some() {
+                    self.undo_pending_chans();
+                }
                 self.answer = None;
                 self.set_signaling(SignalingState::Stable);
                 Ok(())
             },
             (_, SdpType::Pranswer) => Err("pranswer is not supported".into()),
         }
+    }
+
+    /// The answer to the current remote offer as script sees it: each m-line's direction is what
+    /// the offer allows intersected with its transceiver's direction (a remote-made transceiver is
+    /// recvonly until script sets it or addTrack takes it), applied to the session too, so we
+    /// never claim to send on a line we have nothing for. None: no remote offer.
+    fn make_answer(&mut self) -> Option<String> {
+        let raw = self.answer.clone()?;
+        let mut dirs = vec![];
+        for &(mid, offered) in &self.offered {
+            let want = self
+                .trs
+                .iter()
+                .find(|t| t.mid == Some(mid) && !t.stopped)
+                .map(|t| to_str0m(t.direction))
+                .unwrap_or(offered);
+            let d = intersect(offered, want);
+            rtc_dbg!("answer m-line {mid}: offer allows {offered:?}, transceiver {want:?} -> {d:?}");
+            if self.rtc.media(mid).is_some_and(|m| m.direction() != d) {
+                // Session state only: the change belongs to this answer, no new offer.
+                self.rtc.sdp_api().set_direction(mid, d);
+            }
+            dirs.push((mid.to_string(), d));
+        }
+        Some(self.scrub_sdp(&set_sdp_directions(&raw, &dirs)))
+    }
+
+    /// A remote candidate's type, from its line ("... typ srflx ..."), by its address.
+    fn note_remote_type(&mut self, addr: SocketAddr, line: &str) {
+        let mut toks = line.split_ascii_whitespace();
+        let typ = toks.by_ref().find(|t| *t == "typ").and_then(|_| toks.next());
+        let typ = match typ {
+            Some("host") => "host",
+            Some("srflx") => "srflx",
+            Some("prflx") => "prflx",
+            Some("relay") => "relay",
+            _ => return,
+        };
+        self.remote_types.retain(|(a, _)| *a != addr);
+        self.remote_types.push((addr, typ));
+    }
+
+    /// The IP candidates in a remote description (str0m takes those itself).
+    fn note_sdp_types(&mut self, sdp: &str) {
+        for l in sdp.lines() {
+            let Some(body) = l.trim().strip_prefix("a=") else { continue };
+            if !body.starts_with("candidate:") {
+                continue;
+            }
+            let t: Vec<&str> = body.split_ascii_whitespace().collect();
+            let (Some(ip), Some(port)) = (t.get(4), t.get(5)) else { continue };
+            let (Ok(ip), Ok(port)) = (ip.parse::<std::net::IpAddr>(), port.parse::<u16>()) else {
+                continue;
+            };
+            self.note_remote_type(SocketAddr::new(ip, port), body);
+        }
+    }
+
+    /// transport, candidate-pair and the two candidates of the selected pair: ids, states and types
+    /// only. Addresses stay out (the page has the mDNS names it was given, nothing more).
+    fn transport_stats(&self, now: f64) -> Vec<RtpStats> {
+        let pair = self
+            .selected
+            .or_else(|| self.last_pair.map(|(l, r)| (l, r, None)))
+            .filter(|_| self.ice_connected);
+        let Some((local, remote, rtt)) = pair else {
+            return vec![];
+        };
+        let ty = |list: &[(SocketAddr, &'static str)], a: SocketAddr, d: &'static str| {
+            list.iter().find(|(x, _)| *x == a).map_or(d, |(_, t)| *t)
+        };
+        let lt = ty(&self.local_types, local, "host");
+        let rt = ty(&self.remote_types, remote, "prflx");
+        let entry = |id: &str, type_: &'static str, extra: String| RtpStats {
+            id: id.into(),
+            type_,
+            kind: "",
+            ssrc: 0,
+            mid: None,
+            bytes: 0,
+            packets: 0,
+            packets_lost: 0,
+            jitter: 0.,
+            audio_level: 0.,
+            round_trip_time: None,
+            timestamp: now,
+            extra,
+        };
+        let rtt = rtt.map_or(String::new(), |d| format!(",\"currentRoundTripTime\":{}", d.as_secs_f64()));
+        let dtls = if self.dtls_connected { "connected" } else { "connecting" };
+        vec![
+            entry(
+                "T01",
+                "transport",
+                format!(",\"selectedCandidatePairId\":\"CP01\",\"dtlsState\":\"{dtls}\",\"iceState\":\"connected\""),
+            ),
+            entry(
+                "CP01",
+                "candidate-pair",
+                format!(
+                    ",\"transportId\":\"T01\",\"localCandidateId\":\"CL01\",\"remoteCandidateId\":\"CR01\",\"state\":\"succeeded\",\"nominated\":true,\"selected\":true{rtt}"
+                ),
+            ),
+            entry(
+                "CL01",
+                "local-candidate",
+                format!(",\"transportId\":\"T01\",\"candidateType\":\"{lt}\",\"protocol\":\"udp\""),
+            ),
+            entry(
+                "CR01",
+                "remote-candidate",
+                format!(",\"transportId\":\"T01\",\"candidateType\":\"{rt}\",\"protocol\":\"udp\""),
+            ),
+        ]
     }
 
     fn stats(&self) -> Vec<RtpStats> {
@@ -1362,6 +2268,7 @@ impl Peer {
                     audio_level: t.level_in,
                     round_trip_time: None,
                     timestamp: now,
+                    extra: String::new(),
                 });
             }
             if sends(t.current) || t.packets_out > 0 {
@@ -1378,19 +2285,29 @@ impl Peer {
                     audio_level: 0.,
                     round_trip_time: None,
                     timestamp: now,
+                    extra: String::new(),
                 });
             }
         }
+        v.extend(self.transport_stats(now));
         v
     }
 
     fn close(&mut self) {
         self.closed = true;
+        // Tell the peer (SCTP shutdown, RTCP BYE, DTLS close_notify) before the sockets go: its
+        // channels then fail and close at once instead of on the consent timeout.
+        if self.rtc.is_alive() && self.rtc.close().is_ok() {
+            let _ = self.drain();
+        }
         self.stop_sockets.store(true, Ordering::Relaxed);
         self.rtc.disconnect();
         for t in &mut self.trs {
             t.send = None;
             t.recv.end();
+        }
+        for c in std::mem::take(&mut self.chans) {
+            self.dc_event(c.dc, DataChannelEvent::StateChange(DataChannelState::Closed));
         }
         self.set_signaling(SignalingState::Closed);
         if self.pc_state != PeerConnectionState::Closed {
@@ -1399,5 +2316,133 @@ impl Peer {
                 .update_connection_state(PeerConnectionState::Closed);
         }
         self.signaller.close();
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+
+    #[test]
+    fn data_channel_options_round_trip() {
+        // partii-net's channel: unordered, maxRetransmits 0, in-band (DCEP).
+        let init = DataChannelInit {
+            label: "d".into(),
+            ordered: false,
+            max_retransmits: Some(0),
+            ..Default::default()
+        };
+        let c = channel_config(&init);
+        assert_eq!(c.label, "d");
+        assert!(!c.ordered);
+        assert_eq!(c.reliability, Reliability::MaxRetransmits { retransmits: 0 });
+        assert_eq!(c.negotiated, None);
+        let back = init_from_config(&c, Some(1));
+        assert_eq!((back.label.as_str(), back.ordered, back.max_retransmits, back.max_packet_life_time, back.negotiated, back.id),
+                   ("d", false, Some(0), None, false, Some(1)));
+        // Out-of-band (negotiated: true, id 7), max packet lifetime.
+        let init = DataChannelInit {
+            label: "n".into(),
+            negotiated: true,
+            id: Some(7),
+            max_packet_life_time: Some(250),
+            ..Default::default()
+        };
+        let c = channel_config(&init);
+        assert_eq!(c.negotiated, Some(7));
+        assert_eq!(c.reliability, Reliability::MaxPacketLifetime { lifetime: 250 });
+        let back = init_from_config(&c, None);
+        assert_eq!((back.negotiated, back.id, back.max_packet_life_time), (true, Some(7), Some(250)));
+        // negotiated: false ignores an id (the DOM would have refused it anyway).
+        let c = channel_config(&DataChannelInit { id: Some(3), ..Default::default() });
+        assert_eq!((c.negotiated, c.reliability.clone(), c.ordered), (None, Reliability::Reliable, true));
+    }
+
+    #[test]
+    fn answer_directions_follow_the_transceiver() {
+        assert_eq!(intersect(Direction::SendRecv, Direction::RecvOnly), Direction::RecvOnly);
+        assert_eq!(intersect(Direction::SendRecv, Direction::SendRecv), Direction::SendRecv);
+        assert_eq!(intersect(Direction::RecvOnly, Direction::SendRecv), Direction::RecvOnly);
+        assert_eq!(intersect(Direction::SendOnly, Direction::RecvOnly), Direction::Inactive);
+        let s = "v=0\r\nm=audio 9 X 111\r\na=mid:0\r\na=sendrecv\r\nm=audio 9 X 111\r\na=mid:1\r\na=sendrecv\r\nm=audio 9 X 111\r\na=mid:2\r\n";
+        let out = set_sdp_directions(s, &[("0".into(), Direction::RecvOnly), ("2".into(), Direction::SendOnly)]);
+        assert_eq!(out, "v=0\r\nm=audio 9 X 111\r\na=mid:0\r\na=recvonly\r\nm=audio 9 X 111\r\na=mid:1\r\na=sendrecv\r\nm=audio 9 X 111\r\na=sendonly\r\na=mid:2\r\n");
+        assert_eq!(offer_mids(s).iter().map(|m| m.to_string()).collect::<Vec<_>>(), ["0", "1", "2"]);
+    }
+
+    const NAME: &str = "0a1b2c3d-1111-4222-8333-444455556666.local";
+
+    fn sdp(lines: &[&str]) -> String {
+        let mut s = "v=0\r\no=str0m-0.25 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n".to_owned();
+        for l in lines {
+            s.push_str(l);
+            s.push_str("\r\n");
+        }
+        s
+    }
+
+    #[test]
+    fn host_candidates_become_names_or_go() {
+        let ip: IpAddr = "192.168.122.40".parse().unwrap();
+        let host = "a=candidate:1 1 udp 2130706175 192.168.122.40 50000 typ host";
+        let srflx = "a=candidate:2 1 udp 1694498815 203.0.113.9 61000 typ srflx raddr 192.168.122.40 rport 50000";
+        let other = "a=candidate:3 1 udp 2130706175 10.9.9.9 50001 typ host";
+        let input = sdp(&[host, srflx, other]);
+        // With a name: the host line names it, the srflx line hides its base, the unknown host goes.
+        let out = scrub_sdp_with(&input, &[(ip, Some(NAME))]);
+        assert!(out.contains(&format!("a=candidate:1 1 udp 2130706175 {NAME} 50000 typ host\r\n")), "{out}");
+        assert!(out.contains("typ srflx raddr 0.0.0.0 rport 0\r\n"), "{out}");
+        assert!(!out.contains("192.168.") && !out.contains("10.9.9.9"), "{out}");
+        assert!(out.starts_with("v=0\r\n") && out.contains("c=IN IP4 0.0.0.0\r\n"));
+        // Without mDNS (fail closed): no host line at all, the srflx stays.
+        let out = scrub_sdp_with(&input, &[(ip, None)]);
+        assert!(!out.contains("typ host"), "{out}");
+        assert!(out.contains("203.0.113.9 61000 typ srflx raddr 0.0.0.0 rport 0"), "{out}");
+        assert!(!out.contains("192.168."), "{out}");
+    }
+
+    #[test]
+    fn remote_names_are_split_out() {
+        let named = format!("a=candidate:1 1 udp 2122260223 {NAME} 54321 typ host generation 0");
+        let input = sdp(&[&named, "a=candidate:2 1 udp 1 203.0.113.9 3478 typ relay raddr 0.0.0.0 rport 0"]);
+        let (rest, lines) = split_mdns_candidates(&input);
+        assert_eq!(lines, vec![named.trim_start_matches("a=").to_owned()]);
+        assert!(!rest.contains(".local") && rest.contains("typ relay"));
+    }
+
+    #[test]
+    fn stun_xor_mapped_address() {
+        // A binding success with XOR-MAPPED-ADDRESS 203.0.113.9:61000.
+        let port = 61000u16 ^ (STUN_MAGIC >> 16) as u16;
+        let ip: Vec<u8> = [203u8, 0, 113, 9].iter().zip(STUN_MAGIC.to_be_bytes()).map(|(a, b)| a ^ b).collect();
+        let mut m = vec![0x01, 0x01, 0x00, 12];
+        m.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        m.extend_from_slice(&[7; 12]);
+        m.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+        m.extend_from_slice(&port.to_be_bytes());
+        m.extend_from_slice(&ip);
+        assert_eq!(stun_mapped_address(&m), Some("203.0.113.9:61000".parse().unwrap()));
+    }
+
+    /// A registered name resolves in process, each registration is a fresh name, and a dropped
+    /// name is no longer answered.
+    #[test]
+    fn names_resolve_in_process() {
+        let n = crate::mdns::register("127.0.0.1".parse().unwrap());
+        let Some(n) = n else {
+            eprintln!("no mDNS responder here (5353 not bindable): skipped");
+            return;
+        };
+        assert!(crate::mdns::is_mdns_name(n.as_str()));
+        assert_eq!(
+            crate::mdns::resolve(n.as_str(), Duration::from_millis(100)),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        let other = crate::mdns::register("127.0.0.1".parse().unwrap()).unwrap();
+        assert_ne!(n.as_str(), other.as_str(), "a fresh name each time");
+        let s = n.as_str().to_owned();
+        drop(n);
+        // Gone once dropped (nothing else answers a random name).
+        assert_eq!(crate::mdns::resolve(&s, Duration::from_millis(300)), None);
     }
 }
