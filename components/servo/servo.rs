@@ -406,6 +406,10 @@ impl ServoInner {
 
     fn send_new_frame_ready_messages(&self) {
         let webviews_needing_repaint = self.paint.borrow().webviews_needing_repaint();
+        // partii (cut 1a deferred): the first frame is ready, so the TLS prewarm can start without slowing it.
+        if !webviews_needing_repaint.is_empty() {
+            net::connector::partii_tls_deferred_go();
+        }
 
         for webview in webviews_needing_repaint
             .iter()

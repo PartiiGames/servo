@@ -290,6 +290,11 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
+        // partii (cut 1a deferred): the first https connection starts the TLS prewarm, so the certificate store
+        // loads while the TCP connect and handshake are under way.
+        if dst.scheme_str() == Some("https") {
+            partii_tls_deferred_go();
+        }
         // partii: a plain-http connection waits for one of its host's slots before it connects (the inner future
         // does nothing until polled) and keeps it for its whole life, so a host never has more than
         // `http1_host_limit()` connections open, idle pooled ones included (as browsers: 6 per host).
@@ -460,34 +465,63 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
 #[inline]
 pub fn prewarm_tls() {
     // partii (cut 1a): with PARTII_TLS_LAZY=1 nothing is prewarmed; the entropy is gathered at the first
-    // TLS use instead (a game served from file: or localhost never pays for it).
+    // TLS use instead (a game served from file: or localhost never pays for it). With PARTII_TLS_LAZY=2
+    // (deferred) the prewarm runs later, see [partii_tls_deferred_go].
     if partii_tls_lazy() {
         return;
     }
-    #[servo_tracing::instrument]
-    fn prewarm_tls_impl() {
-        let mut sink = [0u8; 32];
-        // The first access can be slow, if the provider needs to gather entropy.
-        let _ = CRYPTO_PROVIDER_CACHE.secure_random.fill(&mut sink);
-        // Note: We don't need to explicitly force initialize RUSTLS_PLATFORM_VERIFIER_CACHE,
-        // since the resource manager thread will do that during startup.
-    }
+    spawn_tls_prewarm(false);
+}
 
+#[servo_tracing::instrument]
+fn prewarm_tls_impl(with_store: bool) {
+    let mut sink = [0u8; 32];
+    // The first access can be slow, if the provider needs to gather entropy.
+    let _ = CRYPTO_PROVIDER_CACHE.secure_random.fill(&mut sink);
+    // Note: We don't need to explicitly force initialize RUSTLS_PLATFORM_VERIFIER_CACHE,
+    // since the resource manager thread will do that during startup (except in partii's
+    // deferred mode, where this thread loads the store).
+    if with_store {
+        LazyLock::force(&RUSTLS_PLATFORM_VERIFIER_CACHE);
+    }
+}
+
+fn spawn_tls_prewarm(with_store: bool) {
     if let Err(error) = std::thread::Builder::new()
         .name("Net-TLS-prewarm".into())
-        .spawn(prewarm_tls_impl)
+        .spawn(move || prewarm_tls_impl(with_store))
     {
         warn!("Failed to spawn thread to prewarm TLS: {error:?}");
     }
 }
 
+/// partii (cut 1a deferred, PARTII_TLS_LAZY=2): start the TLS prewarm (entropy and the platform certificate
+/// store) on its own thread, once. Called by the embedder when the first frame is shown and by the connector at
+/// the first https connection, whichever comes first; a no-op in the other modes.
+pub fn partii_tls_deferred_go() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if partii_tls_mode() != 2 || STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    spawn_tls_prewarm(true);
+}
+
 /// partii (cut 1a, A/B switch until the gate judges it): PARTII_TLS_LAZY=1 skips the TLS prewarm thread and
 /// loads the platform certificate store at the first certificate check instead of at resource-thread start-up
 /// (a cold start read ~250 files under /etc/ssl/certs and spent ~45 ms CPU on entropy before the first paint).
+/// PARTII_TLS_LAZY=2 (deferred): the same at start-up, and the prewarm thread (which also loads the store) starts
+/// once the first frame is shown or at the first https connection ([partii_tls_deferred_go]).
 pub fn partii_tls_lazy() -> bool {
-    static LAZY: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("PARTII_TLS_LAZY").is_ok_and(|v| v == "1"));
-    *LAZY
+    partii_tls_mode() != 0
+}
+
+fn partii_tls_mode() -> u8 {
+    static MODE: LazyLock<u8> = LazyLock::new(|| match std::env::var("PARTII_TLS_LAZY").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    });
+    *MODE
 }
 
 /// The platform verifier, created on its first use (see [partii_tls_lazy]).
