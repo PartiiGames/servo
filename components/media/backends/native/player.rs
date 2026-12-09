@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
@@ -306,6 +306,31 @@ pub struct NativePlayer {
     opened: Mutex<bool>,
     /// The user's intent (play/pause), as opposed to `PlayState::playing`, which also waits for data.
     want_play: Mutex<bool>,
+    /// Bytes this player counts in MEM_BUF (its fetch buffer's capacity) and MEM_OPEN (the file handed to its thread).
+    mem_buf: AtomicUsize,
+    mem_open: AtomicUsize,
+}
+
+// PARTII_MEDIA_MEM_LOG=<file> (gamemem stream, GATE-AUDIOPLAYER): every 10 s one line "<unix ms> <live players>
+// <fetch-buffer capacity bytes> <bytes handed to player threads>", the same in A and B (independent of
+// PARTII_MEDIA_PLAYER_MOVE), to pin the player's share of the heap.
+static MEM_LIVE: AtomicIsize = AtomicIsize::new(0);
+static MEM_BUF: AtomicIsize = AtomicIsize::new(0);
+static MEM_OPEN: AtomicIsize = AtomicIsize::new(0);
+fn mem_log_start() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        let Some(path) = std::env::var_os("PARTII_MEDIA_MEM_LOG") else { return };
+        let _ = thread::Builder::new().name("PartiiMediaMemLog".to_owned()).spawn(move || {
+            use std::io::Write;
+            let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+            loop {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let _ = writeln!(f, "{ms} {} {} {}", MEM_LIVE.load(Ordering::Relaxed), MEM_BUF.load(Ordering::Relaxed), MEM_OPEN.load(Ordering::Relaxed));
+                thread::sleep(std::time::Duration::from_secs(10));
+            }
+        });
+    });
 }
 
 impl NativePlayer {
@@ -315,6 +340,8 @@ impl NativePlayer {
         renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
     ) -> Self {
+        mem_log_start();
+        MEM_LIVE.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(PlayerShared {
             state: Mutex::new(PlayState {
                 fifo: FrameQueue::new(),
@@ -358,7 +385,15 @@ impl NativePlayer {
             input_size: Mutex::new(None),
             opened: Mutex::new(false),
             want_play: Mutex::new(false),
+            mem_buf: AtomicUsize::new(0),
+            mem_open: AtomicUsize::new(0),
         }
+    }
+
+    fn mem_buf_now(&self, data: &Vec<u8>) {
+        let new = data.capacity();
+        let old = self.mem_buf.swap(new, Ordering::Relaxed);
+        MEM_BUF.fetch_add(new as isize - old as isize, Ordering::Relaxed);
     }
 
     fn send(&self, cmd: Cmd) {
@@ -399,9 +434,15 @@ impl NativePlayer {
                 // two plus up to 2x Vec slack for every live <audio> (gamemem: hexii's 96 MB player heap at 20 min).
                 let mut bytes = std::mem::take(&mut *data);
                 bytes.shrink_to_fit();
+                self.mem_open.store(bytes.capacity(), Ordering::Relaxed);
+                MEM_OPEN.fetch_add(bytes.capacity() as isize, Ordering::Relaxed);
+                self.mem_buf_now(&data);
                 self.send(Cmd::Open(Arc::new(bytes)));
             } else {
-                self.send(Cmd::Open(Arc::new(data.clone())));
+                let bytes = data.clone();
+                self.mem_open.store(bytes.capacity(), Ordering::Relaxed);
+                MEM_OPEN.fetch_add(bytes.capacity() as isize, Ordering::Relaxed);
+                self.send(Cmd::Open(Arc::new(bytes)));
             }
         }
     }
@@ -416,6 +457,9 @@ fn move_bytes() -> bool {
 
 impl Drop for NativePlayer {
     fn drop(&mut self) {
+        MEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+        MEM_BUF.fetch_sub(self.mem_buf.load(Ordering::Relaxed) as isize, Ordering::Relaxed);
+        MEM_OPEN.fetch_sub(self.mem_open.load(Ordering::Relaxed) as isize, Ordering::Relaxed);
         self.send(Cmd::Quit);
     }
 }
@@ -481,6 +525,7 @@ impl Player for NativePlayer {
             let mut data = self.data.lock().unwrap();
             let want = (size as usize).min(16 << 20).saturating_sub(data.len());
             data.reserve_exact(want);
+            self.mem_buf_now(&data);
         }
         self.open_if_complete(false);
         Ok(())
@@ -508,7 +553,11 @@ impl Player for NativePlayer {
             // A refetch after we already have the whole file (e.g. a DOM-side seek refetch).
             return Ok(());
         }
-        self.data.lock().unwrap().extend_from_slice(&data);
+        {
+            let mut buf = self.data.lock().unwrap();
+            buf.extend_from_slice(&data);
+            self.mem_buf_now(&buf);
+        }
         self.open_if_complete(false);
         Ok(())
     }
