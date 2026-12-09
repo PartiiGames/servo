@@ -71,8 +71,22 @@ const STOPPED: u8 = 3;
 /// How long shutdown waits for the thread to see the stop flag (one draw: a variant compile).
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// `PARTII_WR_PRECOMPILE` (SWGL plan, precompile cut screening, 2026-12-09): `all` (default, today's behaviour), `none`
+/// or `0` (no background thread and no second context: shaders compile on first use), `seed` (only the built-in seed
+/// states, not the ones the start-up budget left: a fixed list). `PARTII_WR_PRECOMPILE_MAX=N` keeps at most the first N
+/// entries (any mode).
 pub(crate) fn enabled() -> bool {
-    std::env::var("PARTII_WR_PRECOMPILE").as_deref() != Ok("0")
+    !matches!(std::env::var("PARTII_WR_PRECOMPILE").as_deref(), Ok("0") | Ok("none"))
+}
+
+/// True when only the built-in seed is compiled (`PARTII_WR_PRECOMPILE=seed`).
+pub(crate) fn seed_only() -> bool {
+    std::env::var("PARTII_WR_PRECOMPILE").as_deref() == Ok("seed")
+}
+
+/// `PARTII_WR_PRECOMPILE_MAX`, if set.
+pub(crate) fn max_entries() -> Option<usize> {
+    std::env::var("PARTII_WR_PRECOMPILE_MAX").ok().and_then(|v| v.parse().ok())
 }
 
 fn deferred() -> bool {
