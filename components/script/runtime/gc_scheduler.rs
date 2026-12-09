@@ -161,6 +161,10 @@ struct Config {
     /// The gray-roots remark (`gray_roots`): on unless `PARTII_GC_GRAY_REMARK=0`, a test switch
     /// only (the moved-edge stress test's control turns every remark off to show the hazard).
     gray_remark: bool,
+    /// The expose barrier and the Rust pre-write barriers between slices (`set_marking`): on unless
+    /// `PARTII_GC_EXPOSE_BARRIER=0`, a test switch only (with every remark off too, the moved-edge
+    /// stress test's control has no Rust-side cover at all).
+    expose_barrier: bool,
 }
 
 fn env_ms(name: &str, default: u64) -> Duration {
@@ -308,6 +312,7 @@ fn config() -> &'static Config {
             Ok("1")
         ),
         gray_remark: !matches!(std::env::var("PARTII_GC_GRAY_REMARK").as_deref(), Ok("0")),
+        expose_barrier: !matches!(std::env::var("PARTII_GC_EXPOSE_BARRIER").as_deref(), Ok("0")),
     })
 }
 
@@ -1216,7 +1221,9 @@ unsafe extern "C" fn slice_callback(
             // WeakRef treats dead objects that aren't finalized yet as gone.
             let in_progress = unsafe { js::jsapi::IsIncrementalGCInProgress(cx) };
             let sweeping = SWEEP_STARTED.with(Cell::get);
-            incremental_gc::set_marking(in_progress && (!sweeping || incremental_sweep()));
+            incremental_gc::set_marking(
+                in_progress && (!sweeping || incremental_sweep()) && config().expose_barrier,
+            );
             incremental_gc::set_sweeping(in_progress && sweeping);
         },
         GCProgress::GC_CYCLE_END => {
