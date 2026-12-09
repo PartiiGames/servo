@@ -162,6 +162,7 @@ impl Drop for Painter {
 
 impl Painter {
     pub(crate) fn new(rendering_context: Rc<dyn RenderingContext>, paint: &Paint) -> Self {
+        let _span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootPainter);
         let webrender_gl = rendering_context.gleam_gl_api();
 
         // Make sure the gl context is made current.
@@ -263,6 +264,7 @@ impl Painter {
         ));
 
         let painter_id = PainterId::next();
+        let wr_init_span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootWebRenderInit);
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
             webrender_gl.clone(),
             Box::new(RenderNotifier::new(painter_id, paint.paint_proxy.clone())),
@@ -320,6 +322,7 @@ impl Painter {
             None,
         )
         .expect("Unable to initialize WebRender.");
+        drop(wr_init_span);
 
         webrender_renderer.set_external_image_handler(external_image_handlers);
 

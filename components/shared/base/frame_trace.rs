@@ -74,6 +74,29 @@ pub enum Phase {
     WebGlContext = 52,
     WebGlCompile = 53,
     WebGlUpload = 54,
+    // Partii (perf stream, boot-spans): start-up, before the first frame, on the embedder's thread (later only when an
+    // embedder makes another rendering context or webview: a popup, the launcher's next game). Spans nest:
+    // BootRenderingContext holds BootGlConnection, BootGlDevice, BootGlContext and BootGlSurface; BootWebView holds
+    // BootPainter, which holds BootWebRenderInit.
+    /// Creating the rendering context (`SoftwareRenderingContext::new`, `WindowRenderingContext::new`), whole.
+    BootRenderingContext = 70,
+    /// The surfman connection and adapter: on Linux the X11/EGL connection, mostly dlopen of the GL driver.
+    BootGlConnection = 71,
+    /// surfman `create_device` (the EGL/CGL/WGL display or device).
+    BootGlDevice = 72,
+    /// The GL context: context descriptor, `create_context`, loading the GL entry points (gleam, glow).
+    BootGlContext = 73,
+    /// The context's first surface (or swap chain): create, bind, make current.
+    BootGlSurface = 74,
+    /// `ServoBuilder::build` (`Servo::new`): constellation, paint, resource threads, fonts, script setup.
+    BootServoBuild = 75,
+    /// `WebViewBuilder::build` (`WebView::new`): the painter on first use of a rendering context, then the request
+    /// for the first navigation (the load itself runs on other threads, after this).
+    BootWebView = 76,
+    /// `Painter::new`: the WebRender worker pool, WebRender and the painter's state for one rendering context.
+    BootPainter = 77,
+    /// `webrender::create_webrender_instance` (renderer, shaders it compiles up front, backend threads).
+    BootWebRenderInit = 78,
 }
 
 /// Spans of these phases that follow each other within this gap on one thread, at the same

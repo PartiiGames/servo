@@ -1522,6 +1522,7 @@ impl Default for ServoBuilder {
 
 impl ServoBuilder {
     pub fn build(self) -> Servo {
+        let _span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootServoBuild);
         Servo::new(self)
     }
 

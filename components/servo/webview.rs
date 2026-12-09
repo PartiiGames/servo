@@ -1170,6 +1170,7 @@ impl WebViewBuilder {
 
     /// Create the [`WebView`] using the configuration specified in this [`WebViewBuilder`].
     pub fn build(self) -> WebView {
+        let _span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootWebView);
         WebView::new(self)
     }
 }
