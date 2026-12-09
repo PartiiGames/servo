@@ -143,7 +143,12 @@ impl SurfmanRenderingContext {
         adapter: &Adapter,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
     ) -> Result<Self, Error> {
-        let device = connection.create_device(adapter)?;
+        use servo_base::frame_trace::{Phase, span};
+        let device = {
+            let _span = span(Phase::BootGlDevice);
+            connection.create_device(adapter)?
+        };
+        let _span = span(Phase::BootGlContext);
 
         let flags = ContextAttributeFlags::ALPHA |
             ContextAttributeFlags::DEPTH |
@@ -355,10 +360,17 @@ impl SoftwareRenderingContext {
             return Err(Error::Failed);
         }
 
-        let connection = new_surfman_connection()?;
-        let adapter = connection.create_software_adapter()?;
+        use servo_base::frame_trace::{Phase, span};
+        let _span = span(Phase::BootRenderingContext);
+        let (connection, adapter) = {
+            let _span = span(Phase::BootGlConnection);
+            let connection = new_surfman_connection()?;
+            let adapter = connection.create_software_adapter()?;
+            (connection, adapter)
+        };
         let surfman_rendering_info = SurfmanRenderingContext::new(&connection, &adapter, None)?;
 
+        let _surface_span = span(Phase::BootGlSurface);
         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
         let surface =
             surfman_rendering_info.create_surface(SurfaceType::Generic { size: surfman_size })?;
@@ -547,10 +559,18 @@ impl WindowRenderingContext {
             return Err(Error::Failed);
         }
 
+        use servo_base::frame_trace::{Phase, span};
+        let _span = span(Phase::BootRenderingContext);
         let swgl_target = swgl_target_of(&display_handle, &window_handle);
-        let connection = Connection::from_display_handle(display_handle)?;
-        let adapter = connection.create_adapter()?;
+        let (connection, adapter) = {
+            let _span = span(Phase::BootGlConnection);
+            let connection = Connection::from_display_handle(display_handle)?;
+            let adapter = connection.create_adapter()?;
+            (connection, adapter)
+        };
         let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
+
+        let _surface_span = span(Phase::BootGlSurface);
 
         let native_widget = connection
             .create_native_widget_from_window_handle(

@@ -166,6 +166,7 @@ impl Drop for Painter {
 
 impl Painter {
     pub(crate) fn new(rendering_context: Rc<dyn RenderingContext>, paint: &Paint) -> Self {
+        let _span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootPainter);
         let embedder_rendering_context = rendering_context.clone();
         // Partii (SWGL plan, runtime harness/perf/swgl-plan.txt): on a software system GL, WebRender may draw
         // with SWGL instead (paint_api swgl.rs: the selection rule, the present, the fallback). Linux only.
@@ -295,6 +296,7 @@ impl Painter {
         ));
 
         let painter_id = PainterId::next();
+        let wr_init_span = servo_base::frame_trace::span(servo_base::frame_trace::Phase::BootWebRenderInit);
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
             webrender_gl.clone(),
             Box::new(RenderNotifier::new(painter_id, paint.paint_proxy.clone())),
@@ -370,6 +372,7 @@ impl Painter {
             None,
         )
         .expect("Unable to initialize WebRender.");
+        drop(wr_init_span);
 
         webrender_renderer.set_external_image_handler(external_image_handlers);
 
