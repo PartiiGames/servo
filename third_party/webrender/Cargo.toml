@@ -209,6 +209,8 @@ version = "1"
 version = "0.4"
 
 [dependencies.swgl]
+# Partii: the vendored swgl 0.70.0 (third_party/swgl, built with clang; third_party/PARTII.md).
+path = "../swgl"
 version = "0.70"
 optional = true
 package = "swgl"

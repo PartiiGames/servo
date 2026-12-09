@@ -176,6 +176,18 @@ fn main() {
     println!("cargo:rerun-if-changed=src/gl.cc");
     let mut build = cc::Build::new();
     build.cpp(true);
+    // Partii: swgl's C++ is compiled with clang, whatever CC/CXX the rest of the build uses (GCC takes hours
+    // on gl.cc: GCC bug 99785). PARTII_SWGL_CXX overrides the compiler; a CXX that is already clang is kept.
+    println!("cargo:rerun-if-env-changed=PARTII_SWGL_CXX");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        let cxx = std::env::var("PARTII_SWGL_CXX").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+            match std::env::var("CXX") {
+                Ok(v) if v.contains("clang") => v,
+                _ => "clang++".to_owned(),
+            }
+        });
+        build.compiler(cxx);
+    }
 
     let _suppressed_cflags_env_vars = cflags_env_vars()
         .filter_map(|(key, value)| {
@@ -213,7 +225,8 @@ fn main() {
                 .flag("-fno-math-errno");
         }
         // SWGL relies heavily on inlining for performance so override -Oz with -O2
-        if tool.args().contains(&"-Oz".into()) {
+        // (Partii: and -Os, which our shipped profiles use: opt-level "s").
+        if tool.args().contains(&"-Oz".into()) || tool.args().contains(&"-Os".into()) {
             build.flag("-O2");
         }
 

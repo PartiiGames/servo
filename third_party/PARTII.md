@@ -94,3 +94,16 @@ Patches on top of sctp-proto 0.10.9:
 - `Stream::packetize`: an empty message (PPI WebRTC String Empty / Binary Empty) is sent as one 0x00 byte (RFC 8831
   sec. 6.6). Upstream produced no DATA chunk, so `RTCDataChannel.send("")` (and empty ArrayBuffer/Blob) never
   arrived (WPT RTCDataChannel-send, -bufferedAmount waited on it). str0m's receive side already drops the byte.
+
+## swgl (third_party/swgl, 0.70.0 from crates.io)
+
+`swgl/` is crates.io `swgl 0.70.0` (MPL-2.0; webrender commit 2e341fa, the same as our webrender 0.70.0, shaders
+identical), vendored unchanged in its own commit and used by `webrender/` as a path dependency (its `sw_compositor`
+feature, Linux only: components/paint and components/shared/paint enable it for Linux targets, never macOS or iOS).
+SWGL is WebRender's software GL; Partii uses it instead of llvmpipe on a software GL (paint_api `swgl`, SWGL plan
+harness/perf/swgl-plan.txt in the runtime).
+
+Patches on top of swgl 0.70.0 (build.rs only):
+- gl.cc is compiled with clang whatever CC/CXX the rest of the build uses (GCC takes hours on it, GCC bug 99785):
+  `PARTII_SWGL_CXX` overrides the compiler, a CXX that is already clang is kept.
+- `-Os` (our shipped profiles' opt-level "s") is lifted to `-O2` like upstream's `-Oz`: SWGL relies on inlining.
