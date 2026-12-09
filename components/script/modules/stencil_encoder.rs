@@ -35,9 +35,14 @@ const STACK: usize = 8 << 20;
 pub(crate) const SHUTDOWN_CAP: Duration = Duration::from_millis(200);
 
 /// A stencil to encode and write, with one reference held until it is encoded or dropped.
+/// The key inputs travel with it: the key (stencil_disk::key) and the full-source hash are computed on the encoder
+/// thread (gate v6: a first launch does no hashing on the script thread).
 pub(crate) struct PendingEncode {
     pub stencil: *mut Stencil,
-    pub key: [u8; 32],
+    pub source: Arc<str>,
+    pub url: String,
+    pub line: u32,
+    pub intro: Option<&'static str>,
     pub build_id: Vec<u8>,
     pub folders: Vec<Folder>,
 }
@@ -182,7 +187,17 @@ fn run(shared: &Shared) {
             bytes.as_ref().map_or(0, |b| b.len())
         ));
         match bytes {
-            Some(bytes) => stencil_disk::write_blocking(&p.folders, &p.key, &p.build_id, bytes),
+            Some(bytes) => {
+                let t1 = Instant::now();
+                let k = stencil_disk::key(&p.build_id, &p.url, p.line, p.intro, &p.source);
+                let sh = stencil_disk::source_hash(&p.source);
+                note(format_args!(
+                    "hash {} us (key + full-source sha256 over {} bytes) on the encoder thread",
+                    t1.elapsed().as_micros(),
+                    p.source.len()
+                ));
+                stencil_disk::write_blocking(&p.folders, &k, &p.build_id, &sh, bytes)
+            },
             None => note(format_args!("encode failed: not written")),
         }
         drop(p);
@@ -276,13 +291,17 @@ mod tests {
                 writable: true,
             }]
         };
+        let source: Arc<str> = Arc::from(src.as_str());
         let enc = Encoder::start(Duration::ZERO).unwrap();
         const N: usize = 40;
         for i in 0..N {
             assert!(unsafe { t::add_ref(s) });
             enc.push(PendingEncode {
                 stencil: s,
-                key: [i as u8; 32],
+                source: source.clone(),
+                url: format!("test://m{i}.js"),
+                line: 1,
+                intro: None,
                 build_id: b"test".to_vec(),
                 folders: folders(),
             });
