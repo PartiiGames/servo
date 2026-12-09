@@ -378,6 +378,13 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         // the data as an image fill: no re-rasterizing the old content plus the new one, and
         // translucent pixels replace rather than blend, as the spec says.
         if self.copy_into_pixmap(&surface, source, destination) {
+            // Partii (perf, putImageData): its pixels are in the canvas now; give the buffer back
+            // to the pool the script thread copies the next ImageData into.
+            if let Ok(pixmap) = Arc::try_unwrap(surface) {
+                if let Ok(bytes) = bytemuck::allocation::try_cast_vec::<_, u8>(pixmap.take()) {
+                    pixels::buffer_pool::give(bytes);
+                }
+            }
             return;
         }
         self.ensure_drawing();

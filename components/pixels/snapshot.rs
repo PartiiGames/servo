@@ -106,11 +106,51 @@ impl SnapshotData {
     }
 }
 
+impl SnapshotData {
+    /// Partii (perf, putImageData): the bytes as an owned `Vec`, taking the shared buffer without
+    /// a copy when this is its only (in-process) owner and the range starts at 0; else a copy (in
+    /// a pooled buffer when one fits, see `buffer_pool`).
+    fn into_vec(self) -> Vec<u8> {
+        if !crate::buffer_pool::enabled() {
+            return match self {
+                SnapshotData::Owned(data) => data,
+                shared => shared.to_vec(),
+            };
+        }
+        match self {
+            SnapshotData::Owned(data) => data,
+            SnapshotData::SharedVec(data, range) => match Arc::try_unwrap(data) {
+                Ok(mut vec) if range.start == 0 && range.end <= vec.len() => {
+                    vec.truncate(range.end);
+                    vec
+                },
+                Ok(vec) => crate::buffer_pool::copy_from(&vec[range]),
+                Err(data) => crate::buffer_pool::copy_from(&data[range]),
+            },
+            SnapshotData::SharedMemory(data, range) => {
+                let shared = match Arc::try_unwrap(data) {
+                    Ok(memory) => match memory.try_into_vec() {
+                        Ok(mut vec) if range.start == 0 && range.end <= vec.len() => {
+                            vec.truncate(range.end);
+                            return vec;
+                        },
+                        Ok(vec) => return crate::buffer_pool::copy_from(&vec[range]),
+                        Err(memory) => Arc::new(memory),
+                    },
+                    Err(data) => data,
+                };
+                crate::buffer_pool::copy_from(&shared[range])
+            },
+        }
+    }
+}
+
 impl DerefMut for SnapshotData {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             SnapshotData::SharedMemory(..) | SnapshotData::SharedVec(..) => {
-                *self = SnapshotData::Owned(self.to_vec());
+                let shared = std::mem::replace(self, SnapshotData::Owned(Vec::new()));
+                *self = SnapshotData::Owned(shared.into_vec());
                 &mut *self
             },
             SnapshotData::Owned(items) => items,
@@ -288,6 +328,32 @@ impl Snapshot {
         &mut self.data
     }
 
+    /// Partii (perf, putImageData): like `to_shared`, but moves an owned buffer into the shared
+    /// snapshot (no copy in a single process; IPC copies as before).
+    pub fn into_shared(self) -> SharedSnapshot {
+        if !crate::buffer_pool::enabled() {
+            return self.to_shared();
+        }
+        let (data, byte_range) = match self.data {
+            SnapshotData::SharedMemory(data, byte_range) => (data, byte_range),
+            SnapshotData::SharedVec(data, byte_range) => (
+                Arc::new(GenericSharedMemory::from_arc_vec(data)),
+                byte_range,
+            ),
+            SnapshotData::Owned(data) => {
+                let len = data.len();
+                (Arc::new(GenericSharedMemory::from_vec(data)), 0..len)
+            },
+        };
+        SharedSnapshot {
+            size: self.size,
+            data,
+            byte_range,
+            format: self.format,
+            alpha_mode: self.alpha_mode,
+        }
+    }
+
     pub fn to_shared(&self) -> SharedSnapshot {
         let (data, byte_range) = match &self.data {
             SnapshotData::SharedMemory(data, byte_range) => (data.clone(), byte_range.clone()),
@@ -399,11 +465,7 @@ impl Snapshot {
 
 impl From<Snapshot> for Vec<u8> {
     fn from(value: Snapshot) -> Self {
-        match value.data {
-            SnapshotData::SharedMemory(..) => Vec::from(value.as_raw_bytes()),
-            SnapshotData::SharedVec(..) => Vec::from(value.as_raw_bytes()),
-            SnapshotData::Owned(data) => data,
-        }
+        value.data.into_vec()
     }
 }
 
@@ -425,6 +487,17 @@ pub struct SharedSnapshot {
 }
 
 impl SharedSnapshot {
+    /// Partii (perf, putImageData): like `to_owned`, without keeping a second reference to the
+    /// data (so the receiver may take the buffer without a copy).
+    pub fn into_owned(self) -> Snapshot {
+        Snapshot {
+            size: self.size,
+            data: SnapshotData::SharedMemory(self.data, self.byte_range),
+            format: self.format,
+            alpha_mode: self.alpha_mode,
+        }
+    }
+
     pub fn to_owned(&self) -> Snapshot {
         Snapshot {
             size: self.size,

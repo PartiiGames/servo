@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+pub mod buffer_pool;
 mod decoding;
 mod snapshot;
 
@@ -641,6 +642,13 @@ pub enum Multiply {
 }
 
 pub fn transform_inplace(pixels: &mut [u8], multiply: Multiply, swap_rb: bool, clear_alpha: bool) {
+    if matches!(multiply, Multiply::PreMultiply) &&
+        !swap_rb &&
+        !clear_alpha &&
+        buffer_pool::enabled()
+    {
+        return premultiply_inplace_skip_opaque(pixels);
+    }
     match (multiply, swap_rb, clear_alpha) {
         (Multiply::None, true, true) => generic_transform_inplace::<0, true, true>(pixels),
         (Multiply::None, true, false) => generic_transform_inplace::<0, true, false>(pixels),
@@ -659,6 +667,26 @@ pub fn transform_inplace(pixels: &mut [u8], multiply: Multiply, swap_rb: bool, c
             generic_transform_inplace::<2, false, false>(pixels)
         },
     }
+}
+
+/// Partii (perf, putImageData): premultiply RGBA8 in place, skipping runs of opaque pixels. Games
+/// that putImageData every frame mostly write opaque pixels (alpha 255), where premultiplying
+/// changes nothing; blocks of 8 pixels are checked with one AND over their alpha bytes and left
+/// alone when all are opaque. Same results as `generic_transform_inplace::<1, false, false>`.
+pub fn premultiply_inplace_skip_opaque(pixels: &mut [u8]) {
+    const BLOCK: usize = 32; // 8 pixels
+    let mut blocks = pixels.chunks_exact_mut(BLOCK);
+    for block in &mut blocks {
+        let mut alpha = 0xffu8;
+        for px in block.chunks_exact(4) {
+            alpha &= px[3];
+        }
+        if alpha == 0xff {
+            continue;
+        }
+        generic_transform_inplace::<1, false, false>(block);
+    }
+    generic_transform_inplace::<1, false, false>(blocks.into_remainder());
 }
 
 pub fn generic_transform_inplace<
@@ -735,6 +763,33 @@ fn is_webp(buffer: &[u8]) -> bool {
 #[cfg(test)]
 mod test {
     use super::detect_image_format;
+
+    #[test]
+    fn premultiply_skip_opaque_matches_generic() {
+        // Mixed opaque / translucent / transparent pixels, lengths not a multiple of the block.
+        for len_px in [0usize, 1, 7, 8, 9, 31, 64, 1000] {
+            let mut a: Vec<u8> = (0..len_px * 4)
+                .map(|i| {
+                    let px = i / 4;
+                    if i % 4 == 3 {
+                        match px % 11 {
+                            0 => 0,
+                            3 => 128,
+                            7 => 254,
+                            _ if px % 50 < 25 => 255,
+                            _ => (px * 37 % 256) as u8,
+                        }
+                    } else {
+                        (i * 91 % 256) as u8
+                    }
+                })
+                .collect();
+            let mut b = a.clone();
+            super::premultiply_inplace_skip_opaque(&mut a);
+            super::generic_transform_inplace::<1, false, false>(&mut b);
+            assert_eq!(a, b, "len {len_px}");
+        }
+    }
 
     #[test]
     fn test_supported_images() {

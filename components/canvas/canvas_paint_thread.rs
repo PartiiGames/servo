@@ -355,7 +355,7 @@ impl CanvasPaintThread {
             CanvasCommand::PutImageData(rect, snapshot) => {
                 let prof = servo_base::partii_prof::start();
                 self.canvas(canvas_id)
-                    .put_image_data(snapshot.to_owned(), rect);
+                    .put_image_data(snapshot.into_owned(), rect);
                 servo_base::partii_prof::stop(servo_base::partii_prof::Counter::PutCanvas, prof);
             },
             CanvasCommand::UpdateImage(canvas_epoch) => {

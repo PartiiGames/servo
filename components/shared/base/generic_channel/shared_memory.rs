@@ -114,6 +114,16 @@ impl GenericSharedMemory {
         }
     }
 
+    /// Partii (perf, putImageData): the bytes as an owned `Vec` without copying when this is the
+    /// only in-process reference; otherwise (IPC, or shared) hands `self` back.
+    pub fn try_into_vec(self) -> Result<Vec<u8>, Self> {
+        match self.0 {
+            GenericSharedMemoryVariant::InProcess(arc) => Arc::try_unwrap(arc)
+                .map_err(|arc| GenericSharedMemory(GenericSharedMemoryVariant::InProcess(arc))),
+            ipc => Err(GenericSharedMemory(ipc)),
+        }
+    }
+
     pub fn from_bytes_with_mutator(bytes: &[u8], mutator: impl FnOnce(&mut [u8])) -> Self {
         let mut shared_memory = Self::from_bytes(bytes);
         match &mut shared_memory.0 {

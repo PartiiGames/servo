@@ -191,7 +191,11 @@ impl ImageData {
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            self.get_rect(no_gc, rect).into_owned(),
+            // Partii (perf, putImageData): a pooled buffer, see pixels::buffer_pool.
+            match self.get_rect(no_gc, rect) {
+                Cow::Borrowed(bytes) => pixels::buffer_pool::copy_from(bytes),
+                Cow::Owned(bytes) => bytes,
+            },
         )
     }
 

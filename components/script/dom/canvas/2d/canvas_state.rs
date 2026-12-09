@@ -2332,7 +2332,7 @@ impl CanvasState {
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::PutImageData(
             dst_rect,
-            snapshot.to_shared(),
+            snapshot.into_shared(),
         ));
         servo_base::partii_prof::stop(servo_base::partii_prof::Counter::PutScript, prof);
         Ok(())
