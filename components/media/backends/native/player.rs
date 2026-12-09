@@ -384,7 +384,7 @@ impl NativePlayer {
         if *opened {
             return;
         }
-        let data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         let complete = force
             || self
                 .input_size
@@ -393,9 +393,25 @@ impl NativePlayer {
                 .is_some_and(|size| size > 0 && data.len() as u64 >= size);
         if complete && !data.is_empty() {
             *opened = true;
-            self.send(Cmd::Open(Arc::new(data.clone())));
+            if move_bytes() {
+                // The player thread owns the file from here; push_data ignores anything after open, so nothing reads
+                // `data` again. Moving it out (and dropping the growth slack) keeps one copy of the file instead of
+                // two plus up to 2x Vec slack for every live <audio> (gamemem: hexii's 96 MB player heap at 20 min).
+                let mut bytes = std::mem::take(&mut *data);
+                bytes.shrink_to_fit();
+                self.send(Cmd::Open(Arc::new(bytes)));
+            } else {
+                self.send(Cmd::Open(Arc::new(data.clone())));
+            }
         }
     }
+}
+
+/// PARTII_MEDIA_PLAYER_MOVE=1 (gamemem stream, GATE-AUDIOPLAYER; off by default until the gate passes): the player
+/// keeps one exact-size copy of a media file instead of the fetch buffer plus a copy.
+fn move_bytes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_MEDIA_PLAYER_MOVE").is_ok_and(|v| v == "1"))
 }
 
 impl Drop for NativePlayer {
@@ -459,6 +475,12 @@ impl Player for NativePlayer {
 
     fn set_input_size(&self, size: u64) -> Result<(), PlayerError> {
         *self.input_size.lock().unwrap() = Some(size);
+        if move_bytes() && !*self.opened.lock().unwrap() {
+            // Fetch straight into an exact-size buffer (no doubling slack); capped so a bogus length can't reserve much.
+            let mut data = self.data.lock().unwrap();
+            let want = (size as usize).min(256 << 20).saturating_sub(data.len());
+            data.reserve_exact(want);
+        }
         self.open_if_complete(false);
         Ok(())
     }
