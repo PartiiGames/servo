@@ -21,7 +21,7 @@ path = "lib.rs"
 
 [dependencies]
 # Partii: direct, so build.rs runs after mozjs_sys's and finds its headers (incremental_gc_shim.cpp).
-mozjs_sys = { version = "=153.3.0-1", default-features = false }
+mozjs_sys = { version = "=153.9.0-0", default-features = false }
 atomic_refcell = { workspace = true }
 bitflags = { workspace = true }
 crossbeam-channel = { workspace = true }
