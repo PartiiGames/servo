@@ -267,6 +267,31 @@ fn choose_mozjs_build(
         .map(|e| e.path().join("out").join("build"))
         .filter_map(|b| Some((b.clone(), std::fs::read(b.join("jsapi.rs")).ok()?)))
         .collect();
+    // Partii (sm-esr, 2026-12-11): a target dir that built an older mozjs_sys keeps that build next to the new
+    // one, and then the bindings differ and the shim would be left out (no GC black remark, and a null delayed
+    // dispatch: waitAsync with a timeout segfaults). Keep the builds of the SpiderMonkey version this crate pins,
+    // by its configure define MOZILLA_VERSION, when any of them has headers.
+    let builds = {
+        let pinned = pinned_mozjs_version();
+        let wanted = |b: &std::path::Path| {
+            let defs = std::fs::read_to_string(b.join("js/src/js-confdefs.h")).unwrap_or_default();
+            pinned
+                .as_ref()
+                .is_some_and(|v| defs.lines().any(|l| l.trim() == format!("#define MOZILLA_VERSION \"{v}\"")))
+        };
+        if builds.len() > 1 && builds.iter().any(|(b, _)| wanted(b)) {
+            let kept: Vec<_> = builds.iter().filter(|(b, _)| wanted(b)).cloned().collect();
+            println!(
+                "cargo::warning=incremental_gc_shim: {} of {} mozjs_sys builds are SpiderMonkey {}",
+                kept.len(),
+                builds.len(),
+                pinned.as_deref().unwrap_or("?")
+            );
+            kept
+        } else {
+            builds
+        }
+    };
     let Some((_, first)) = builds.first() else {
         return Err(format!("no mozjs_sys build under {}", build_root.display()));
     };
@@ -309,4 +334,15 @@ fn choose_mozjs_build(
         ));
     }
     Err(why.join("; "))
+}
+
+/// The SpiderMonkey version this crate pins (`mozjs_sys = { version = "=153.9.0-0" ... }` in its Cargo.toml),
+/// as SpiderMonkey's MOZILLA_VERSION spells it ("153.9.0").
+fn pinned_mozjs_version() -> Option<String> {
+    let manifest = std::path::Path::new(&env::var_os("CARGO_MANIFEST_DIR")?).join("Cargo.toml");
+    println!("cargo::rerun-if-changed={}", manifest.display());
+    let toml = std::fs::read_to_string(manifest).ok()?;
+    let line = toml.lines().find(|l| l.trim_start().starts_with("mozjs_sys"))?;
+    let v = line.split("version").nth(1)?.split('"').nth(1)?.trim_start_matches('=');
+    Some(v.split('-').next()?.to_string())
 }
