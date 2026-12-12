@@ -15,7 +15,7 @@ use deny_public_fields::DenyPublicFields;
 use devtools_traits::EventListenerInfo;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{JS_GetFunctionObject, SupportUnscopables};
+use js::jsapi::{JS_GetFunctionObject, JSTracer, SupportUnscopables};
 use js::jsval::JSVal;
 use js::rust::wrappers2::CompileFunction;
 use js::rust::{CompileOptionsWrapper, HandleObject, transform_u16_to_source_text};
@@ -57,7 +57,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::bindings::trace::HashMapTracedValues;
+use crate::dom::bindings::trace::{HashMapTracedValues, JSTraceable};
 use crate::dom::csp::{CspReporting, InlineCheckType};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
@@ -161,11 +161,29 @@ fn get_compiled_handler(
     compiled.take()
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf, PartialEq)]
+#[derive(Clone, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 enum EventListenerType {
     Additive(TracedCallback<EventListener>),
     Inline(RefCell<InlineEventListener>),
+}
+
+// Partii: the std `RefCell`s of the listener lists are traced without touching their borrow flag, as
+// `DomRefCell` is (script_bindings/cell.rs, `borrow_for_gc_trace`). A listener entry is an `Rc` that
+// several lists share (a target's map and every `EventListeners` clone a dispatch keeps), so with
+// SpiderMonkey's parallel marking two GC helper threads can trace the same cell at once; `borrow()` is a
+// non-atomic increment and decrement of the flag, a lost update leaves it at -1 ("mutably borrowed"), and
+// the next trace panics: the R2 soak's Digii runs, 2026-12-12, "RefCell already mutably borrowed" at
+// mozjs_sys trace.rs:164 from `incremental_gc::remark` (both arms, fatal, exit 101). Reading through
+// `as_ptr()` is safe for the same reason as there: the mutator is stopped while a slice marks.
+#[expect(unsafe_code)]
+unsafe impl JSTraceable for EventListenerType {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        match self {
+            EventListenerType::Additive(callback) => unsafe { callback.trace(trc) },
+            EventListenerType::Inline(cell) => unsafe { (*cell.as_ptr()).trace(trc) },
+        }
+    }
 }
 
 impl js::gc::Rootable for EventListenerType {}
@@ -386,12 +404,22 @@ impl std::cmp::PartialEq for EventListenerEntry {
     }
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(Clone, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 /// A mix of potentially uncompiled and compiled event listeners of the same type.
 pub(crate) struct EventListeners(
     #[conditional_malloc_size_of] Vec<Rc<RefCell<EventListenerEntry>>>,
 );
+
+// Partii: see `EventListenerType`'s trace: each shared entry is read without touching its borrow flag.
+#[expect(unsafe_code)]
+unsafe impl JSTraceable for EventListeners {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        for entry in self.0.iter() {
+            unsafe { (*entry.as_ptr()).trace(trc) };
+        }
+    }
+}
 
 impl js::gc::Rootable for EventListeners {}
 
