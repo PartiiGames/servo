@@ -66,9 +66,11 @@ Patches on top of webrender 0.70.0:
   updates and frame builds, texture-cache uploads and shader compiles. Servo's paint sets them when
   `PARTII_FRAME_TRACE` is on (servo_base::frame_trace); unset, a span is one `OnceLock` load.
 
-- `PARTII_WR_RTPOOL_MB=<1..64>` (gamemem stream, GATE-MEMCUTS cut 1; unset = WebRender's 64 MB): the size
-  under which the idle render target pool is never trimmed (src/resource_cache.rs `gc_render_targets`). The
-  shared atlas sizes come from Servo's paint (`PARTII_WR_TCACHE`, components/paint/painter.rs).
+- Render target pool, Partii default 8 MB (GATE-MEMCUTS-CONFIRM cut 1c3b, passed 2026-12-12; WebRender's is 64 MB):
+  the size under which the idle pool is never trimmed (src/resource_cache.rs `gc_render_targets`).
+  `PARTII_WR_RTPOOL_MB=<1..64>` overrides it. The shared atlas sizes are smaller by default too: lin 1024,
+  glyph 512, a8 512, a8glyph 512. They are set in Servo's paint (`PARTII_WR_TCACHE` overrides,
+  components/paint/painter.rs).
 
 ## Taffy (third_party/taffy, 0.14.0 from crates.io)
 - `TrackSizingFunction::has_fixed_component` counts calc() as a fixed <length-percentage> (src/style/grid.rs).

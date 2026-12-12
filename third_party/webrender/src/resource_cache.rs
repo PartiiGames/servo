@@ -1861,8 +1861,8 @@ impl ResourceCache {
         // number of frames. For now this is set at 320 MB (10x the normal memory threshold).
         //
         // [1] https://bugzilla.mozilla.org/show_bug.cgi?id=1494099
-        // Partii (gamemem stream, GATE-MEMCUTS cut 1): PARTII_WR_RTPOOL_MB=<MB> lowers the size under which
-        // the idle render target pool is never trimmed (WebRender's default 64 MB; 1..=64 accepted).
+        // Partii (gamemem stream, GATE-MEMCUTS-CONFIRM cut 1c3b): the idle render target pool is kept whole only
+        // under 8 MB (WebRender's 64 MB). PARTII_WR_RTPOOL_MB=<MB> overrides it (1..=64 accepted).
         self.gc_render_targets(
             partii_rt_pool_threshold_bytes(),
             32 * 1024 * 1024 * 10,
@@ -2599,15 +2599,16 @@ fn partii_rt_pool_threshold_bytes() -> usize {
 fn partii_rt_pool_mb(v: Option<&str>) -> usize {
     match v.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(mb) if (1..=64).contains(&mb) => mb,
-        _ => 64,
+        _ => 8,
     }
 }
 
 #[test]
 fn partii_rt_pool_mb_parses() {
-    assert_eq!(partii_rt_pool_mb(None), 64);
+    assert_eq!(partii_rt_pool_mb(None), 8);
     assert_eq!(partii_rt_pool_mb(Some("16")), 16);
-    assert_eq!(partii_rt_pool_mb(Some("0")), 64);
-    assert_eq!(partii_rt_pool_mb(Some("500")), 64);
-    assert_eq!(partii_rt_pool_mb(Some("x")), 64);
+    assert_eq!(partii_rt_pool_mb(Some("64")), 64);
+    assert_eq!(partii_rt_pool_mb(Some("0")), 8);
+    assert_eq!(partii_rt_pool_mb(Some("500")), 8);
+    assert_eq!(partii_rt_pool_mb(Some("x")), 8);
 }
