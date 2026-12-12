@@ -206,9 +206,27 @@ fn build_incremental_gc_shim() {
             dir
         },
         Err(why) => {
+            // Partii (partii-backend 2026-12-11): in a release profile a missing shim is a build
+            // error. Without event_loop_shim.cpp SpiderMonkey's delayed dispatch is null and every
+            // Atomics.waitAsync with a finite timeout jumps to address 0; a warning let such a
+            // build through once (two mozjs_sys builds in one target dir). PROFILE is "release"
+            // for every profile that inherits release (release-fast, production, ...).
+            // PARTII_SHIM_OPTIONAL=1 turns it back into a warning, for a build that knowingly
+            // links servo/mozjs's prebuilt archive (no headers).
+            println!("cargo::rerun-if-env-changed=PARTII_SHIM_OPTIONAL");
+            let fix = "MOZJS_FROM_SOURCE=1, or MOZJS_ARCHIVE=<a Partii mozjs archive>, builds it";
+            if env::var("PROFILE").as_deref() == Ok("release") &&
+                env::var_os("PARTII_SHIM_OPTIONAL").is_none_or(|v| v != "1")
+            {
+                panic!(
+                    "incremental_gc_shim: {why}. A release build without the GC and event-loop \
+                     shims would crash on Atomics.waitAsync timeouts ({fix}; \
+                     PARTII_SHIM_OPTIONAL=1 to build without them anyway)"
+                );
+            }
             println!(
                 "cargo::warning=incremental_gc_shim: {why}; built without the black remark \
-                 (MOZJS_FROM_SOURCE=1, or MOZJS_ARCHIVE=<a Partii mozjs archive>, builds it)"
+                 ({fix})"
             );
             return;
         },
