@@ -11,7 +11,8 @@
 //! real time, so render threads and players run (and AnalyserNodes see real samples) on machines
 //! without a sound card.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
@@ -36,6 +37,28 @@ pub struct Output {
     format: Mutex<(u32, usize, OutputKind)>,
     /// Frames per output callback (the device's period), last seen; 0 before the first one.
     period: AtomicUsize,
+    /// Partii: when a rendered buffer last held sound (ms on `clock()`), for the background pause.
+    last_sound_ms: AtomicU64,
+    /// Partii: sound rendered while the device was closed in the background, played first when it reopens.
+    pending: Mutex<VecDeque<f32>>,
+}
+
+/// Partii: every window of the app is out of sight (the embedder says so: `set_background`). While it is and the output
+/// has been silent for `BACKGROUND_SILENT`, the device stream is closed (no device callbacks, no sound server thread);
+/// the sources are still rendered in time every `BACKGROUND_POLL`, and the first sound (or the app coming back) opens
+/// the device again with that sound queued first. Audible sound is never cut.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+const BACKGROUND_SILENT: Duration = Duration::from_secs(5);
+const BACKGROUND_POLL: Duration = Duration::from_millis(100);
+
+/// Partii: the app is out of sight (`true`) or back.
+pub fn set_background(background: bool) {
+    BACKGROUND.store(background, Ordering::SeqCst);
+}
+
+fn clock() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 static OUTPUT: OnceLock<Arc<Output>> = OnceLock::new();
@@ -70,9 +93,25 @@ impl Output {
         }
     }
 
+    /// Partii: how long the output has rendered only silence.
+    fn silent_for(&self) -> Duration {
+        Duration::from_millis(clock().saturating_sub(self.last_sound_ms.load(Ordering::Relaxed)))
+    }
+
     pub(crate) fn render(&self, out: &mut [f32], channels: usize, rate: u32) {
         self.period
             .store(out.len() / channels.max(1), Ordering::Relaxed);
+        // Sound rendered while the device was closed in the background goes first (the device just reopened).
+        let queued = {
+            let mut pending = self.pending.lock().unwrap();
+            let n = pending.len().min(out.len());
+            for (o, s) in out.iter_mut().zip(pending.drain(..n)) {
+                *o = s;
+            }
+            n
+        };
+        let out_all = out;
+        let out = &mut out_all[queued..];
         out.iter_mut().for_each(|s| *s = 0.);
         let sources: Vec<Arc<dyn OutputSource>> = {
             let mut sources = self.sources.lock().unwrap();
@@ -85,8 +124,39 @@ impl Output {
         for s in out.iter_mut() {
             *s = s.clamp(-1., 1.);
         }
+        if queued > 0 || out.iter().any(|s| s.abs() > 1e-5) {
+            self.last_sound_ms.store(clock(), Ordering::Relaxed);
+        }
         // The far end for the microphones' echo cancellation (nothing to do when none is open).
-        crate::aec::feed_render(out, channels, rate);
+        crate::aec::feed_render(out_all, channels, rate);
+    }
+
+    /// Partii: the device stream is closed in the background: render the sources in time every BACKGROUND_POLL
+    /// (they stay in step, as the null output does) until one sounds or the app is back; keep that sound for the
+    /// device.
+    fn background_until_sound(&self, rate: u32, channels: usize) {
+        let max_frames = (rate as usize) / 5;
+        let mut buf = vec![0f32; max_frames * channels];
+        let start = Instant::now();
+        let mut frames_done: u64 = 0;
+        loop {
+            thread::sleep(BACKGROUND_POLL);
+            let due = (start.elapsed().as_secs_f64() * rate as f64) as u64;
+            if due > frames_done + max_frames as u64 {
+                frames_done = due - max_frames as u64;
+            }
+            let frames = (due - frames_done) as usize;
+            frames_done += frames as u64;
+            let out = &mut buf[..frames * channels];
+            self.render(out, channels, rate);
+            let sound = out.iter().any(|s| s.abs() > 1e-5);
+            if sound || !BACKGROUND.load(Ordering::SeqCst) {
+                if sound {
+                    self.pending.lock().unwrap().extend(out.iter().copied());
+                }
+                return;
+            }
+        }
     }
 
     fn start() -> Arc<Output> {
@@ -94,6 +164,8 @@ impl Output {
             sources: Mutex::new(Vec::new()),
             period: AtomicUsize::new(0),
             format: Mutex::new((NULL_DEFAULT_RATE, 2, OutputKind::Null)),
+            last_sound_ms: AtomicU64::new(clock()),
+            pending: Mutex::new(VecDeque::new()),
         });
         let force_null = std::env::var("PARTII_AUDIO")
             .map(|v| v.eq_ignore_ascii_case("null") || v == "0" || v.eq_ignore_ascii_case("off"))
@@ -121,10 +193,28 @@ impl Output {
                             let _ = ready_tx.send(());
                             retry = DEVICE_RETRY_MIN;
                             // Keep the stream alive on this thread (cpal streams aren't Send on
-                            // every platform) until it reports an error.
-                            let error = err_rx.recv();
-                            warn!("audio output: device stream failed ({error:?}); reopening");
+                            // every platform) until it reports an error, or (Partii) the app is in the
+                            // background and silent: then it closes until there is sound again.
+                            let error = loop {
+                                match err_rx.recv_timeout(Duration::from_millis(500)) {
+                                    Ok(e) => break Some(e),
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break Some("disconnected".to_owned()),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        if BACKGROUND.load(Ordering::SeqCst) && output_.silent_for() >= BACKGROUND_SILENT {
+                                            break None;
+                                        }
+                                    },
+                                }
+                            };
                             drop(stream);
+                            match error {
+                                Some(error) => warn!("audio output: device stream failed ({error}); reopening"),
+                                None => {
+                                    info!("audio output: closed (background, silent); reopens on sound or when back");
+                                    output_.background_until_sound(rate, channels);
+                                    info!("audio output: reopening (sound or back)");
+                                },
+                            }
                             continue;
                         },
                         Err(error) if attempts == 1 => {

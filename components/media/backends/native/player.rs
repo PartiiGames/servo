@@ -152,6 +152,9 @@ enum Cmd {
     Pause,
     Seek(f64),
     Quit,
+    /// Partii: nothing to do, only a look at the state again (resume after suspend: a player on its own thread that
+    /// isn't ticking waits for a command).
+    Wake,
 }
 
 /// Where a player's commands go. Audio-only players (every `<audio>`, `new Audio()`) share one hub
@@ -372,10 +375,15 @@ impl NativePlayer {
         }
     }
 
-    /// Lets a hub player tick again after a change made outside the commands (resume).
+    /// Lets a player tick again after a change made outside the commands (resume): the hub, or its own thread.
     fn wake(&self) {
-        if let Route::Hub(hub, _) = &*self.cmd.lock().unwrap() {
-            let _ = hub.send(HubMsg::Wake);
+        match &*self.cmd.lock().unwrap() {
+            Route::Hub(hub, _) => {
+                let _ = hub.send(HubMsg::Wake);
+            },
+            Route::Own(tx) => {
+                let _ = tx.send(Cmd::Wake);
+            },
         }
     }
 
@@ -879,7 +887,15 @@ impl PlayerThread {
     fn run(mut self, rx: Receiver<Cmd>) {
         self.start();
         loop {
-            match rx.recv_timeout(TICK) {
+            // Partii: tick every TICK only while it plays (needs_tick), as the hub does; otherwise wait for the next
+            // command. A paused or never-started video element then costs no wakeups (the idle gate: a minimized
+            // game's video thread woke 66 times a second for nothing).
+            let next = if self.needs_tick() {
+                rx.recv_timeout(TICK)
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match next {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => {},
@@ -897,6 +913,7 @@ impl PlayerThread {
                 Cmd::Pause => "pause".to_owned(),
                 Cmd::Seek(t) => format!("seek {t}"),
                 Cmd::Quit => "quit".to_owned(),
+                Cmd::Wake => "wake".to_owned(),
             };
             log::debug!("player command: {name}");
         }
@@ -915,7 +932,7 @@ impl PlayerThread {
                 }
             },
             Cmd::Seek(time) => self.seek(time),
-            Cmd::Quit => {},
+            Cmd::Quit | Cmd::Wake => {},
         }
     }
 
