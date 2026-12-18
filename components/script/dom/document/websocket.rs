@@ -113,6 +113,9 @@ pub(crate) struct WebSocket {
     callback: LazyCallback<WebSocketDomAction>,
     binary_type: Cell<BinaryType>,
     protocol: DomRefCell<String>, // Subprotocol selected by server
+    /// Partii: counted among its window's open realtime connections (Window::realtime_connection), between the
+    /// connection's establishment and its close.
+    counted: Cell<bool>,
 }
 
 impl WebSocket {
@@ -126,6 +129,18 @@ impl WebSocket {
             callback,
             binary_type: Cell::new(BinaryType::Blob),
             protocol: Default::default(),
+            counted: Cell::new(false),
+        }
+    }
+
+    /// Partii: tell this socket's window (if it belongs to one) that a realtime connection opened or closed, once each.
+    fn count_connection(&self, open: bool) {
+        if self.counted.get() == open {
+            return;
+        }
+        self.counted.set(open);
+        if let Some(window) = self.global().downcast::<Window>() {
+            window.realtime_connection(open);
         }
     }
 
@@ -519,6 +534,7 @@ impl TaskOnce for ConnectionEstablishedTask {
 
         // Step 1.
         ws.ready_state.set(WebSocketRequestState::Open);
+        ws.count_connection(true);
 
         // Step 2: Extensions.
         // TODO: Set extensions to extensions in use.
@@ -572,6 +588,7 @@ impl TaskOnce for CloseTask {
 
         // Step 1.
         ws.ready_state.set(WebSocketRequestState::Closed);
+        ws.count_connection(false);
 
         // Step 2.
         if self.failed {
