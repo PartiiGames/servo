@@ -767,6 +767,10 @@ pub struct ReflowRequest {
     /// Whether or not this document has system focus and is the focused frame
     /// in the frame tree.
     pub frame_focused: bool,
+    /// Partii: the document's window is throttled (its webview hidden: minimized or covered). Layout then styles
+    /// and lays out on its own thread, without waking the style thread pool (the idle gate: a minimized game's
+    /// occasional reflows woke both style threads some 80 times a second).
+    pub throttled: bool,
     /// Whether LCP computation should be halted for this reflow.
     /// From <https://www.w3.org/TR/largest-contentful-paint/#limitations>:
     /// > The LargestContentfulPaint ... algorithm halts ... inputs.

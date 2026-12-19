@@ -49,7 +49,7 @@ pub struct Output {
 /// the device again with that sound queued first. Audible sound is never cut.
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
 const BACKGROUND_SILENT: Duration = Duration::from_secs(5);
-const BACKGROUND_POLL: Duration = Duration::from_millis(100);
+const BACKGROUND_POLL: Duration = Duration::from_millis(250);
 
 /// Partii: the app is out of sight (`true`) or back.
 pub fn set_background(background: bool) {

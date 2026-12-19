@@ -1335,7 +1335,8 @@ impl LayoutThread {
 
         let rayon_pool = STYLE_THREAD_POOL.lock();
         let rayon_pool = rayon_pool.pool();
-        let rayon_pool = rayon_pool.as_ref();
+        // Partii: a throttled (hidden) document lays out on this thread alone: its style threads stay asleep.
+        let rayon_pool = if reflow_request.throttled { None } else { rayon_pool.as_ref() };
 
         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
