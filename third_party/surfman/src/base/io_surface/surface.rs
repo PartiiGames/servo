@@ -33,6 +33,9 @@ use std::os::raw::c_void;
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::idle_link::{IdleLink, Link};
 use std::thread;
 
 const BYTES_PER_PIXEL: i32 = 4;
@@ -90,6 +93,27 @@ pub(crate) struct ViewInfo {
 struct VblankCond {
     mutex: Mutex<()>,
     cond: Condvar,
+    // Partii fork (idle_link.rs): the link stops after idle_link::IDLE_STOP vsyncs with no present, and
+    // a present starts it again. `link` is a retain of the view's own display link, for the stopping thread.
+    idle: IdleLink,
+    link: SendLink,
+}
+
+/// A retained CVDisplayLink that the stopping thread can hold (CoreVideo's display link calls are
+/// thread-safe).
+struct SendLink(CFRetained<CVDisplayLink>);
+unsafe impl Send for SendLink {}
+unsafe impl Sync for SendLink {}
+
+impl Link for SendLink {
+    #[allow(deprecated)]
+    fn start(&self) {
+        CVDisplayLinkStart(&self.0);
+    }
+    #[allow(deprecated)]
+    fn stop(&self) {
+        CVDisplayLinkStop(&self.0);
+    }
 }
 
 /// A native widget on macOS (`NSView`).
@@ -202,6 +226,8 @@ impl Device {
         let next_vblank = Arc::new(VblankCond {
             mutex: Mutex::new(()),
             cond: Condvar::new(),
+            idle: IdleLink::running(),
+            link: SendLink(display_link.clone()),
         });
         CVDisplayLinkSetOutputCallback(
             &display_link,
@@ -434,13 +460,17 @@ impl Surface {
 
             CATransaction::commit();
 
-            // Wait for the next swap interval.
+            // Wait for the next swap interval. Partii fork: the link may have stopped while nothing was
+            // presented (idle_link.rs): it starts again first, with the vblank lock held so its first
+            // callback can't notify before this waits. The wait has a bound, so a link that never ticks
+            // again costs a frame at most, never a hang.
             let next_vblank_mutex_guard = view_info.next_vblank.mutex.lock().unwrap();
+            view_info.next_vblank.idle.present(&view_info.next_vblank.link);
             drop(
                 view_info
                     .next_vblank
                     .cond
-                    .wait(next_vblank_mutex_guard)
+                    .wait_timeout(next_vblank_mutex_guard, Duration::from_millis(50))
                     .unwrap(),
             );
 
@@ -533,6 +563,14 @@ unsafe extern "C-unwind" fn display_link_output_callback(
     {
         let _guard = next_vblank.mutex.lock().unwrap();
         next_vblank.cond.notify_all();
+    }
+    // Partii fork (idle_link.rs): the IDLE_STOP-th vsync with no present asks for a stop, on another
+    // thread: a link isn't stopped from inside its own callback.
+    if next_vblank.idle.vsync() {
+        let keep = next_vblank.clone();
+        let _ = thread::Builder::new()
+            .name("surfman-link-stop".into())
+            .spawn(move || keep.idle.stop_if_idle(&keep.link));
     }
 
     mem::forget(next_vblank);

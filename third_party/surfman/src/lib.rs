@@ -17,6 +17,9 @@ extern crate log;
 #[cfg(all(windows_platform, feature = "sm-angle"))]
 pub mod angle;
 pub(crate) mod base;
+// Partii fork: the display link's stop/restart rule (macOS io_surface), tested on every platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod idle_link;
 #[cfg(macos_platform)]
 pub mod cgl;
 pub mod chains;

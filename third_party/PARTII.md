@@ -100,3 +100,15 @@ Patches on top of sctp-proto 0.10.9:
 - `Stream::packetize`: an empty message (PPI WebRTC String Empty / Binary Empty) is sent as one 0x00 byte (RFC 8831
   sec. 6.6). Upstream produced no DATA chunk, so `RTCDataChannel.send("")` (and empty ArrayBuffer/Blob) never
   arrived (WPT RTCDataChannel-send, -bufferedAmount waited on it). str0m's receive side already drops the byte.
+
+`surfman/` is crates.io `surfman 0.14.0` (the version Servo 0.7.0 locks; MIT/Apache-2.0/MPL-2.0), patched in the same
+way. The vendoring commit copies the published crate unchanged (without the registry's `.cargo_vcs_info.json`,
+`Cargo.toml.orig` and `Cargo.lock`), so `git diff <that commit> -- third_party/surfman` shows every Partii patch.
+Embedders (partii-runtime's tauri-runtime and the game export template) patch it the same way.
+
+Patches on top of surfman 0.14.0:
+- macOS (`src/base/io_surface/surface.rs`, rule in `src/idle_link.rs`): each widget surface's CVDisplayLink stops after
+  30 vsyncs with no present and starts again at the next present, before that present waits for its vsync (the wait
+  is bounded at 50 ms). Upstream runs it for the surface's whole life, so a window nobody sees woke its process on
+  every vsync: a covered Partii game window idled at 2.55-3.09 % of a core on an M5 (macq 3745, 2026-12-20; bar 2 %;
+  Linux, with no display link, about 0.9 %). Tested with a fake link on every platform (`cargo test idle_link`).
