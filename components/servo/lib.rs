@@ -88,6 +88,11 @@ pub use profile_traits;
 pub use resources;
 /// Partii: register hot functions (Hot TS compiled to C) for the `PartiiHot` namespace.
 pub use script::partii_hot;
+/// Partii: the window's display link as a frame clock (surfman, our fork: third_party/surfman/src/idle_link.rs).
+/// macOS has a link per window view; elsewhere these find none and return false.
+pub mod partii_display {
+    pub use surfman::{Vsync, VsyncListener, set_display, set_vsync_listener, wake_display_links, want_vsync};
+}
 pub use servo_base::generic_channel::GenericSender;
 pub use servo_base::id::WebViewId;
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};

@@ -35,7 +35,7 @@ use std::slice;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::idle_link::{IdleLink, Link, Wake};
+use crate::idle_link::{IdleLink, Link, Vsync, VsyncListener, Wake};
 use std::thread;
 
 const BYTES_PER_PIXEL: i32 = 4;
@@ -97,6 +97,9 @@ struct VblankCond {
     // a present starts it again. `link` is a retain of the view's own display link, for the stopping thread.
     idle: IdleLink,
     link: SendLink,
+    // Partii fork: the view this link belongs to (its NSView pointer), and who listens to its vsyncs.
+    view: usize,
+    listener: Mutex<Option<VsyncListener>>,
 }
 
 /// A retained CVDisplayLink that the stopping thread can hold (CoreVideo's display link calls are
@@ -109,6 +112,20 @@ impl Wake for VblankCond {
     /// As a present would: the idle count starts again and a stopped link starts.
     fn wake(&self) {
         self.idle.present(&self.link);
+    }
+    fn view(&self) -> usize {
+        self.view
+    }
+    fn set_listener(&self, listener: Option<VsyncListener>) {
+        *self.listener.lock().unwrap() = listener;
+    }
+    #[allow(deprecated)]
+    fn set_display(&self, display_id: u32) {
+        // CoreVideo's display link calls are thread-safe; a link that is running moves to the new display's vsync.
+        let rc = self.link.0.set_current_cg_display(display_id);
+        if rc != kCVReturnSuccess {
+            log::warn!("surfman: display link to display {display_id}: CVDisplayLinkSetCurrentCGDisplay {rc}");
+        }
     }
 }
 
@@ -235,6 +252,8 @@ impl Device {
             cond: Condvar::new(),
             idle: IdleLink::running(),
             link: SendLink(display_link.clone()),
+            view: Retained::as_ptr(&native_widget.view) as usize,
+            listener: Mutex::new(None),
         });
         CVDisplayLinkSetOutputCallback(
             &display_link,
@@ -573,6 +592,17 @@ unsafe extern "C-unwind" fn display_link_output_callback(
     {
         let _guard = next_vblank.mutex.lock().unwrap();
         next_vblank.cond.notify_all();
+    }
+    // Partii fork: the embedder's frame clock (idle_link::set_vsync_listener), with the display's actual period.
+    let listener = next_vblank.listener.lock().unwrap().clone();
+    if let Some(listener) = listener {
+        let t = _in_output_time.as_ref();
+        let period_ns = if t.videoTimeScale > 0 && t.videoRefreshPeriod > 0 {
+            (t.videoRefreshPeriod as u128 * 1_000_000_000 / t.videoTimeScale as u128) as u64
+        } else {
+            0
+        };
+        listener(Vsync { period_ns });
     }
     // Partii fork (idle_link.rs): the IDLE_STOP-th vsync with no present asks for a stop, on another
     // thread: a link isn't stopped from inside its own callback.

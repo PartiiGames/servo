@@ -76,9 +76,56 @@ impl IdleLink {
     }
 }
 
-/// A display link the embedder can start ahead of a present ([`wake_display_links`]).
+/// A display link the embedder can start ahead of a present ([`wake_display_links`]), listen to and re-target.
 pub(crate) trait Wake: Send + Sync {
     fn wake(&self);
+    /// The view (NSView pointer) whose surface owns this link; 0 for a test fake.
+    fn view(&self) -> usize {
+        0
+    }
+    fn set_listener(&self, _listener: Option<VsyncListener>) {}
+    fn set_display(&self, _display_id: u32) {}
+}
+
+/// One vsync of a view's display link, as its callback saw it.
+#[derive(Clone, Copy, Debug)]
+pub struct Vsync {
+    /// The display's actual refresh period now (CVDisplayLink's output time stamp: 59.94, 120, 144 or 165 Hz, or
+    /// a power-saving lower rate), in nanoseconds; 0 when the link didn't say.
+    pub period_ns: u64,
+}
+
+/// Called on the display link's own thread at every vsync while the link runs: keep it short.
+pub type VsyncListener = std::sync::Arc<dyn Fn(Vsync) + Send + Sync>;
+
+fn with_view(view: usize, f: impl Fn(&dyn Wake)) -> bool {
+    let links: Vec<_> = LINKS.lock().unwrap().iter().filter_map(|l| l.upgrade()).collect();
+    let mut found = false;
+    for l in links.iter().filter(|l| l.view() == view) {
+        f(&**l);
+        found = true;
+    }
+    found
+}
+
+/// Partii fork: `listener` is called at every vsync of the display link of `view` (an NSView pointer, the one the
+/// rendering context was made for), or no longer (None). False when that view has no display link (yet): the link
+/// is made with the view's first widget surface. The embedder drives frame starts from it (tauri-runtime
+/// display_clock.rs), on the same clock the present waits on.
+pub fn set_vsync_listener(view: usize, listener: Option<VsyncListener>) -> bool {
+    with_view(view, |l| l.set_listener(listener.clone()))
+}
+
+/// Partii fork: a frame is wanted on `view`: its link starts if it was stopped, and its idle count starts again,
+/// so a page that asks for frames keeps its link running even when a frame paints nothing.
+pub fn want_vsync(view: usize) -> bool {
+    with_view(view, |l| l.wake())
+}
+
+/// Partii fork: the window of `view` is on another display now (CGDirectDisplayID, winit's monitor native id):
+/// its link follows it, so vsyncs and the present's wait come from the display the window is on.
+pub fn set_display(view: usize, display_id: u32) -> bool {
+    with_view(view, |l| l.set_display(display_id))
 }
 
 /// Every live display link of this process (base/io_surface/surface.rs registers each one it makes).
