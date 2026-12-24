@@ -20,6 +20,8 @@ mod aec;
 pub use aec::set_remote_off as aec_remote_off;
 /// Partii: the app is out of sight (every window minimized, covered or hidden): a silent output closes (output.rs).
 pub use output::set_background as audio_background;
+/// Microphones open right now (fake or device): what our own "microphone on" sign follows.
+pub use capture::mic::open_microphones;
 mod capture;
 mod codecs;
 pub mod decoder;
