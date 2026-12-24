@@ -16,7 +16,7 @@
 // This file is the rule alone, over any `Link`, so it's tested on every platform with a fake one.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 /// Vsyncs with no present before the link stops: about a quarter to half a second.
 pub(crate) const IDLE_STOP: u32 = 30;
@@ -74,6 +74,34 @@ impl IdleLink {
     fn is_running(&self) -> bool {
         *self.running.lock().unwrap()
     }
+}
+
+/// A display link the embedder can start ahead of a present ([`wake_display_links`]).
+pub(crate) trait Wake: Send + Sync {
+    fn wake(&self);
+}
+
+/// Every live display link of this process (base/io_surface/surface.rs registers each one it makes).
+static LINKS: Mutex<Vec<Weak<dyn Wake>>> = Mutex::new(Vec::new());
+
+/// A new display link: kept while it lives (dead ones are dropped here).
+pub(crate) fn register(link: Weak<dyn Wake>) {
+    let mut links = LINKS.lock().unwrap();
+    links.retain(|l| l.strong_count() > 0);
+    links.push(link);
+}
+
+/// Partii fork: start every stopped display link now, as a present would, and restart each one's idle
+/// count. The embedder calls it when a window comes back in sight, before its first frame is made: the
+/// link then runs by the time that frame is presented, so the present waits for one vsync, not for a
+/// link that has to start first (macq 3810, 12-24: 29.7 ms from show to first frame at 120 Hz). Returns
+/// how many links it looked at; a no-op (0) where there is no display link (every platform but macOS).
+pub fn wake_display_links() -> usize {
+    let links: Vec<_> = LINKS.lock().unwrap().iter().filter_map(|l| l.upgrade()).collect();
+    for l in &links {
+        l.wake();
+    }
+    links.len()
 }
 
 #[cfg(test)]
@@ -202,5 +230,45 @@ mod tests {
         assert!(l.is_running() && f.on.load(Ordering::SeqCst));
         let (starts, stops) = (f.starts.load(Ordering::SeqCst), f.stops.load(Ordering::SeqCst));
         assert_eq!(starts, stops, "every stop was followed by exactly one start");
+    }
+
+    /// A registered fake: `wake` is the present rule over its own `IdleLink`.
+    struct Woken {
+        l: IdleLink,
+        f: Fake,
+    }
+
+    impl Wake for Woken {
+        fn wake(&self) {
+            self.l.present(&self.f);
+        }
+    }
+
+    #[test]
+    fn wake_display_links_starts_a_stopped_link_once_and_drops_dead_ones() {
+        let a: Arc<Woken> = Arc::new(Woken { l: IdleLink::running(), f: Fake::new() });
+        let gone: Arc<Woken> = Arc::new(Woken { l: IdleLink::running(), f: Fake::new() });
+        let a_dyn: Arc<dyn Wake> = a.clone();
+        let gone_dyn: Arc<dyn Wake> = gone.clone();
+        register(Arc::downgrade(&a_dyn));
+        register(Arc::downgrade(&gone_dyn));
+        drop((gone_dyn, gone));
+        for _ in 0..IDLE_STOP {
+            a.l.vsync();
+        }
+        a.l.stop_if_idle(&a.f);
+        assert!(!a.l.is_running());
+        // Other tests may register links of their own in this process: count only ours.
+        assert!(wake_display_links() >= 1);
+        assert!(a.l.is_running());
+        wake_display_links();
+        assert_eq!((a.f.starts.load(Ordering::SeqCst), a.f.stops.load(Ordering::SeqCst)), (1, 1));
+        // The count started again: it takes IDLE_STOP more vsyncs to ask for a stop.
+        let asked: u32 = (0..IDLE_STOP - 1).map(|_| a.l.vsync() as u32).sum();
+        assert_eq!(asked, 0);
+        // The next register drops the dead link.
+        let b_dyn: Arc<dyn Wake> = Arc::new(Woken { l: IdleLink::running(), f: Fake::new() });
+        register(Arc::downgrade(&b_dyn));
+        assert!(LINKS.lock().unwrap().iter().all(|l| l.strong_count() > 0));
     }
 }

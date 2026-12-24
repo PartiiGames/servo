@@ -35,7 +35,7 @@ use std::slice;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::idle_link::{IdleLink, Link};
+use crate::idle_link::{IdleLink, Link, Wake};
 use std::thread;
 
 const BYTES_PER_PIXEL: i32 = 4;
@@ -104,6 +104,13 @@ struct VblankCond {
 struct SendLink(CFRetained<CVDisplayLink>);
 unsafe impl Send for SendLink {}
 unsafe impl Sync for SendLink {}
+
+impl Wake for VblankCond {
+    /// As a present would: the idle count starts again and a stopped link starts.
+    fn wake(&self) {
+        self.idle.present(&self.link);
+    }
+}
 
 impl Link for SendLink {
     #[allow(deprecated)]
@@ -234,6 +241,9 @@ impl Device {
             Some(display_link_output_callback),
             mem::transmute(next_vblank.clone()),
         );
+        // Partii fork: the embedder can start this link ahead of a present (idle_link::wake_display_links).
+        let wakeable: Arc<dyn Wake> = next_vblank.clone();
+        crate::idle_link::register(Arc::downgrade(&wakeable));
         CVDisplayLinkStart(&display_link);
 
         CATransaction::begin();

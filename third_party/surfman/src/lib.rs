@@ -20,6 +20,7 @@ pub(crate) mod base;
 // Partii fork: the display link's stop/restart rule (macOS io_surface), tested on every platform.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod idle_link;
+pub use idle_link::wake_display_links;
 #[cfg(macos_platform)]
 pub mod cgl;
 pub mod chains;
