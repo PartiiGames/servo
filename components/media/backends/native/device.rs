@@ -109,6 +109,7 @@ mod imp {
             .build_output_stream::<T, _, _>(
                 config,
                 move |data: &mut [T], _| {
+                    crate::output::note_callback();
                     scratch.resize(data.len(), 0.);
                     output.render(&mut scratch, channels, rate);
                     for (d, s) in data.iter_mut().zip(scratch.iter()) {

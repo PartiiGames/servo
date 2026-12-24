@@ -291,3 +291,16 @@ pub fn add_stereo(frame: &mut [f32], l: f32, r: f32) {
         },
     }
 }
+
+/// Partii: the sound device's render callbacks so far (each is a wake-up of the audio thread: 48000 / 512 frames is
+/// about 94 a second). The games test reports them on their own line, apart from the process's other wake-ups
+/// (partii-backend 12-24: sound plays on while minimized, as in Chrome).
+static CALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn callbacks() -> u64 {
+    CALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn note_callback() {
+    CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
