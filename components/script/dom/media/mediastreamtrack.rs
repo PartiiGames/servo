@@ -7,7 +7,8 @@
 //! readyState, stop, clone, getSettings and mute/unmute/ended events from it; other ids (older
 //! dummy streams) behave as before.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
@@ -16,6 +17,7 @@ use script_bindings::reflector::reflect_dom_object;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::live::{self, TrackEvent};
 use servo_media::streams::registry::MediaStreamId;
+use servo_base::id::PipelineId;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
@@ -94,6 +96,30 @@ impl Drop for DroppableTrack {
     }
 }
 
+thread_local! {
+    /// The tracks each document made (by its global's pipeline: a navigation makes a new one), so that a document
+    /// that goes away stops them all at once (`stop_tracks_of`). Without this a getUserMedia track outlived its
+    /// document: its registry watcher keeps a live track alive, so not even GC ended it, and the microphone stayed
+    /// open until the process quit (boat fmic3, case c: a frame navigated away while recording).
+    static BY_DOCUMENT: RefCell<HashMap<PipelineId, Vec<MediaStreamId>>> = RefCell::new(HashMap::new());
+}
+
+/// <https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow>: when a document is unloaded, every
+/// MediaStreamTrack it made is stopped (Chrome and Firefox do; the camera and microphone close with their last
+/// track). Run from the document's unloading cleanup steps (navigation, reload, a removed frame, a closed window;
+/// each frame's own document runs them too) and when its window's script runtime goes. True if one was live.
+pub(crate) fn stop_tracks_of(pipeline: PipelineId) -> bool {
+    let ids = BY_DOCUMENT.with(|m| m.borrow_mut().remove(&pipeline)).unwrap_or_default();
+    let mut any = false;
+    for id in ids {
+        if live::track_info(&id).is_some_and(|i| !i.ended) {
+            any = true;
+        }
+        live::stop_track(&id);
+    }
+    any
+}
+
 impl MediaStreamTrack {
     pub(crate) fn new_inherited(id: MediaStreamId, ty: MediaStreamType) -> MediaStreamTrack {
         MediaStreamTrack {
@@ -115,6 +141,7 @@ impl MediaStreamTrack {
         id: MediaStreamId,
         ty: MediaStreamType,
     ) -> DomRoot<MediaStreamTrack> {
+        BY_DOCUMENT.with(|m| m.borrow_mut().entry(global.pipeline_id()).or_default().push(id));
         reflect_dom_object(
             cx,
             Box::new(MediaStreamTrack::new_inherited(id, ty)),

@@ -2575,6 +2575,8 @@ impl Window {
     }
 
     pub(crate) fn clear_js_runtime(&self) {
+        // Any track this window's document made and its unload didn't reach (a discarded window).
+        crate::dom::media::mediastreamtrack::stop_tracks_of(self.pipeline_id());
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
 

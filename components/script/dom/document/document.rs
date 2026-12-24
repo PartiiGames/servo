@@ -863,6 +863,13 @@ impl Document {
         // away gives up its pointer lock.
         self.exit_pointer_lock();
 
+        // <https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow>: every track this document made stops
+        // now (camera and microphone close with their last track), so a page that goes away can't keep recording.
+        // A document that had a live one isn't kept for the back/forward cache (as Chrome).
+        if crate::dom::media::mediastreamtrack::stop_tracks_of(self.window.pipeline_id()) {
+            self.salvageable.set(false);
+        }
+
         // Step 1. Let window be document's relevant global object.
         // Step 2. For each WebSocket object webSocket whose relevant global object is window, make disappear webSocket.
         if self.close_outstanding_websockets() {

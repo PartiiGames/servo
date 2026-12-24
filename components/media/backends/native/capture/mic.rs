@@ -13,7 +13,7 @@
 //! a device would (the farm's echo test; `PARTII_RUNTIME_AEC=0` shows the echo).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,47 @@ use servo_media_streams::live::{AudioFormat, AudioSource, create_audio_source};
 use servo_media_streams::registry::MediaStreamId;
 
 use super::FAKE_MIC_LABEL;
+
+/// Microphones open right now (fake or device): up when a mic's thread has its device, down when that thread has let
+/// it go. What "the microphone is on" means for our own sign (partii-backend 12-24: the sign follows the device, not
+/// the page), and the frame checks' device signal (`PARTII_LIVE_STATS=1` logs each change with its wall-clock ms).
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many microphones are open now.
+pub fn open_microphones() -> usize {
+    OPEN.load(Ordering::SeqCst)
+}
+
+/// Counts one microphone open for as long as it lives (the mic thread holds it next to the device).
+struct Opened {
+    label: String,
+    at: Instant,
+}
+
+impl Opened {
+    fn new(label: &str) -> Opened {
+        let n = OPEN.fetch_add(1, Ordering::SeqCst) + 1;
+        log_device(&format!("mic open: {label} ({n} open)"));
+        Opened { label: label.to_owned(), at: Instant::now() }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let n = OPEN.fetch_sub(1, Ordering::SeqCst) - 1;
+        log_device(&format!("mic closed: {} after {} ms ({n} open)", self.label, self.at.elapsed().as_millis()));
+    }
+}
+
+fn log_device(what: &str) {
+    if std::env::var("PARTII_LIVE_STATS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        eprintln!("partii-device: {ms} {what}");
+    }
+}
 
 /// Opens the microphone `set.device_id` (or the default one) and returns its first track.
 pub(crate) fn open(set: &MediaTrackConstraintSet) -> Option<MediaStreamId> {
@@ -76,6 +117,7 @@ fn open_fake() -> MediaStreamId {
     thread::Builder::new()
         .name("PartiiFakeMic".to_owned())
         .spawn(move || {
+            let _open = Opened::new(FAKE_MIC_LABEL);
             // 10 ms chunks on a real-time clock, at 0.5 amplitude.
             let chunk = (RATE / 100) as usize;
             let mut buf = vec![0f32; chunk];
@@ -258,11 +300,13 @@ fn open_device(device_id: Option<&str>) -> Option<MediaStreamId> {
             };
             #[cfg(target_os = "linux")]
             drop(alsa_errors);
+            let open = Opened::new(&label);
             let _ = tx.send(Some(id));
             while !stop.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(100));
             }
             drop(stream);
+            drop(open);
             drop(source);
         })
         .ok()?;
