@@ -20,7 +20,7 @@ pub(crate) mod mic;
 mod v4l2;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use log::warn;
 use servo_media_streams::capture::{Constrain, MediaTrackConstraintSet};
@@ -213,11 +213,38 @@ pub(crate) fn device_id(kind: &str, name: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Cameras open right now (fake or device): up when a camera's sink is made for its capture thread, down when that
+/// thread lets it go (the camera is closed then). The frame checks' device signal (`PARTII_LIVE_STATS=1`: each change
+/// with its wall-clock ms, as the microphone's).
+static CAMERAS_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many cameras are open now.
+pub fn open_cameras() -> usize {
+    CAMERAS_OPEN.load(Ordering::SeqCst)
+}
+
 /// A camera's frames into the live video registry.
 struct RegistrySink {
     source: VideoSource,
     /// Every track of the source stopped.
     unused: Arc<AtomicBool>,
+    label: String,
+    at: std::time::Instant,
+}
+
+impl RegistrySink {
+    fn new(source: VideoSource, unused: Arc<AtomicBool>, label: &str) -> RegistrySink {
+        let n = CAMERAS_OPEN.fetch_add(1, Ordering::SeqCst) + 1;
+        mic::log_device(&format!("camera open: {label} ({n} open)"));
+        RegistrySink { source, unused, label: label.to_owned(), at: std::time::Instant::now() }
+    }
+}
+
+impl Drop for RegistrySink {
+    fn drop(&mut self) {
+        let n = CAMERAS_OPEN.fetch_sub(1, Ordering::SeqCst) - 1;
+        mic::log_device(&format!("camera closed: {} after {} ms ({n} open)", self.label, self.at.elapsed().as_millis()));
+    }
 }
 
 impl FrameSink for RegistrySink {
@@ -253,10 +280,7 @@ pub(crate) fn open_video_track(set: &MediaTrackConstraintSet) -> Option<MediaStr
     let unused = Arc::new(AtomicBool::new(false));
     let u = unused.clone();
     source.on_unused(Box::new(move || u.store(true, Ordering::SeqCst)));
-    let sink = Arc::new(RegistrySink {
-        source: source.clone(),
-        unused,
-    });
+    let sink = Arc::new(RegistrySink::new(source.clone(), unused, &label));
     match open(
         set.device_id.as_deref(),
         set.facing_mode.as_deref(),

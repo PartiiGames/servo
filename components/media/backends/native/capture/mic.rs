@@ -25,8 +25,8 @@ use servo_media_streams::registry::MediaStreamId;
 use super::FAKE_MIC_LABEL;
 
 /// Microphones open right now (fake or device): up when a mic's thread has its device, down when that thread has let
-/// it go. What "the microphone is on" means for our own sign (partii-backend 12-24: the sign follows the device, not
-/// the page), and the frame checks' device signal (`PARTII_LIVE_STATS=1` logs each change with its wall-clock ms).
+/// it go. A test signal (the frame checks: `PARTII_LIVE_STATS=1` logs each change with its wall-clock ms). Partii
+/// draws no on-indicator of its own (Sterling, 12-04): the OS shows the device's, the game says when it listens.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// How many microphones are open now.
@@ -55,7 +55,7 @@ impl Drop for Opened {
     }
 }
 
-fn log_device(what: &str) {
+pub(crate) fn log_device(what: &str) {
     if std::env::var("PARTII_LIVE_STATS").is_ok_and(|v| !v.is_empty() && v != "0") {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
