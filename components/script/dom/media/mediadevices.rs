@@ -32,6 +32,7 @@ use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
     MediaTrackSupportedConstraints,
 };
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
