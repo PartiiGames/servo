@@ -51,8 +51,14 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediadeviceinfo::MediaDeviceInfo;
 use crate::dom::media::mediastream::MediaStream;
 use crate::dom::media::mediastreamtrack::{CaptureSettings, MediaStreamTrack};
-use crate::dom::permissions::request_permission_to_use;
+use embedder_traits::{AllowOrDeny, EmbedderMsg};
+use servo_base::generic_channel::GenericCallback;
+
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::permissions::descriptor_permission_state;
 use crate::dom::promise::{Promise, RootedPromise};
+use crate::dom::window::Window;
 
 #[dom_struct]
 pub(crate) struct MediaDevices {
@@ -196,9 +202,9 @@ fn dom_string_constraint(c: &ConstrainDOMString) -> (Option<Vec<String>>, Option
 impl MediaDevices {
     fn get_user_media(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         constraints: &MediaStreamConstraints,
-    ) -> Result<DomRoot<MediaStream>, GumError> {
+    ) -> Result<(Option<Request>, Option<Request>), GumError> {
         let wants = |c: &BooleanOrMediaTrackConstraints| {
             !matches!(c, BooleanOrMediaTrackConstraints::Boolean(false))
         };
@@ -209,17 +215,97 @@ impl MediaDevices {
         media.set_capture_mocking(pref!(media_fake_video_input));
         let audio = resolve(MediaStreamType::Audio, &constraints.audio)?;
         let video = resolve(MediaStreamType::Video, &constraints.video)?;
+        Ok((audio, video))
+    }
 
+    /// After the checks: each kind still at "prompt" is asked of the embedder without blocking the script thread
+    /// (the page runs while the player decides; partii-backend 12-25), then the devices open. The launcher's
+    /// flow and the OS prompt answer at once; an export's question (partii-tauri-runtime ask.rs) later.
+    fn gum_continue(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        audio: Option<Request>,
+        video: Option<Request>,
+    ) {
         let global = self.global();
-        // The embedder decides (the launcher's camera / microphone flow; the OS prompt on macOS).
-        let allowed = |name| request_permission_to_use(name, &global) == PermissionState::Granted;
-        if audio.is_some() && !allowed(PermissionName::Microphone) {
-            return Err(GumError::NotAllowed("the microphone wasn't allowed"));
+        // A page that went away while the question was up gets nothing (its tracks would outlive it).
+        if global.downcast::<Window>().is_some_and(|w| !w.Document().is_fully_active()) {
+            promise.reject_error(cx, Error::NotAllowed(Some("the page is not active".to_owned())));
+            return;
         }
-        if video.is_some() && !allowed(PermissionName::Camera) {
-            return Err(GumError::NotAllowed("the camera wasn't allowed"));
+        let kinds = [
+            (audio.is_some(), PermissionName::Microphone, "the microphone wasn't allowed"),
+            (video.is_some(), PermissionName::Camera, "the camera wasn't allowed"),
+        ];
+        for (wanted, name, refused) in kinds {
+            if !wanted {
+                continue;
+            }
+            match descriptor_permission_state(name, Some(&*global)) {
+                PermissionState::Granted => {},
+                PermissionState::Denied => {
+                    promise.reject_error(cx, Error::NotAllowed(Some(refused.to_owned())));
+                    return;
+                },
+                PermissionState::Prompt => {
+                    self.ask(cx, promise, name, audio, video);
+                    return;
+                },
+            }
         }
+        let result = self.open(cx, audio, video);
+        self.settle(cx, promise, result);
+    }
 
+    /// One kind asked of the embedder; its answer comes back as a task that records it (as
+    /// request_permission_to_use did) and goes on with gum_continue.
+    fn ask(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        name: PermissionName,
+        audio: Option<Request>,
+        video: Option<Request>,
+    ) {
+        let global = self.global();
+        let Some(webview_id) = global.webview_id() else {
+            promise.reject_error(cx, Error::NotAllowed(Some("no webview to ask".to_owned())));
+            return;
+        };
+        let task_source = global.task_manager().dom_manipulation_task_source().to_sendable();
+        let mut pending = Some((Trusted::new(self), TrustedPromise::new(promise), audio, video));
+        let callback = GenericCallback::new(move |response| {
+            let Some((devices, promise, audio, video)) = pending.take() else {
+                return;
+            };
+            let state = match response.unwrap_or(AllowOrDeny::Deny) {
+                AllowOrDeny::Allow => PermissionState::Granted,
+                AllowOrDeny::Deny => PermissionState::Denied,
+            };
+            task_source.queue(task!(get_user_media_answer: move |cx| {
+                let devices = devices.root();
+                let promise = promise.root(cx);
+                devices
+                    .global()
+                    .permission_state_invocation_results()
+                    .borrow_mut()
+                    .insert(name, state);
+                devices.gum_continue(cx, &promise, audio, video);
+            }));
+        })
+        .expect("Could not create a getUserMedia permission callback");
+        global.send_to_embedder(EmbedderMsg::PromptPermissionAsync(webview_id, name.convert(), callback));
+    }
+
+    fn open(
+        &self,
+        cx: &mut JSContext,
+        audio: Option<Request>,
+        video: Option<Request>,
+    ) -> Result<DomRoot<MediaStream>, GumError> {
+        let media = ServoMedia::get();
+        let global = self.global();
         let stream = MediaStream::new(cx, &global);
         let mut opened = vec![];
         if let Some(r) = audio {
@@ -246,28 +332,15 @@ impl MediaDevices {
         }
         Ok(stream)
     }
-}
 
-impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
-    /// <https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia>
-    fn GetUserMedia(
-        &self,
-        cx: &mut CurrentRealm,
-        constraints: &MediaStreamConstraints,
-    ) -> RootedPromise {
-        let p = Promise::new_in_realm(cx);
-        match self.get_user_media(cx, constraints) {
+    /// Settles getUserMedia's promise with what it got.
+    fn settle(&self, cx: &mut JSContext, p: &RootedPromise, result: Result<DomRoot<MediaStream>, GumError>) {
+        match result {
             Ok(stream) => p.resolve_native(cx, &stream),
             Err(GumError::Type(msg)) => p.reject_error(cx, Error::Type(msg.to_owned())),
-            Err(GumError::NotFound(msg)) => {
-                p.reject_error(cx, Error::NotFound(Some(msg.to_owned())))
-            },
-            Err(GumError::NotAllowed(msg)) => {
-                p.reject_error(cx, Error::NotAllowed(Some(msg.to_owned())))
-            },
-            Err(GumError::NotReadable(msg)) => {
-                p.reject_error(cx, Error::NotReadable(Some(msg.to_owned())))
-            },
+            Err(GumError::NotFound(msg)) => p.reject_error(cx, Error::NotFound(Some(msg.to_owned()))),
+            Err(GumError::NotAllowed(msg)) => p.reject_error(cx, Error::NotAllowed(Some(msg.to_owned()))),
+            Err(GumError::NotReadable(msg)) => p.reject_error(cx, Error::NotReadable(Some(msg.to_owned()))),
             Err(GumError::Overconstrained(msg)) => {
                 // OverconstrainedError: a DOMException by that name (pages check e.name).
                 let e = reflect_dom_object(
@@ -280,6 +353,21 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
                 );
                 p.reject_native(cx, &e);
             },
+        }
+    }
+}
+
+impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia>
+    fn GetUserMedia(
+        &self,
+        cx: &mut CurrentRealm,
+        constraints: &MediaStreamConstraints,
+    ) -> RootedPromise {
+        let p = Promise::new_in_realm(cx);
+        match self.get_user_media(cx, constraints) {
+            Ok((audio, video)) => self.gum_continue(cx, &p, audio, video),
+            Err(e) => self.settle(cx, &p, Err(e)),
         }
         p
     }

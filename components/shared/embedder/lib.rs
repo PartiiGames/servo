@@ -523,6 +523,9 @@ pub enum EmbedderMsg {
     ),
     /// Open interface to request permission specified by prompt.
     PromptPermission(WebViewId, PermissionFeature, GenericSender<AllowOrDeny>),
+    /// The same question answered through a callback, so the script thread runs on while the embedder asks
+    /// (getUserMedia: a page frozen for the player's decision drops out of a multiplayer match).
+    PromptPermissionAsync(WebViewId, PermissionFeature, GenericCallback<AllowOrDeny>),
     /// Async permission request for screen wake lock. The callback is invoked
     /// with the user's decision, which resolves or rejects the pending promise
     /// without blocking the script thread.
