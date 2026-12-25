@@ -24,6 +24,7 @@ pub use output::set_background as audio_background;
 pub use capture::mic::open_microphones;
 /// Cameras open right now (fake or device): the frame checks' device signal.
 pub use capture::open_cameras;
+pub use output::callbacks as audio_output_callbacks;
 mod capture;
 mod codecs;
 pub mod decoder;
