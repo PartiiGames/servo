@@ -14,6 +14,8 @@
 #include "js/TracingAPI.h"
 #include "js/shadow/Zone.h"
 
+#include <cstdio>
+
 namespace {
 
 class BarrierTracer final : public JS::CallbackTracer {
@@ -62,6 +64,14 @@ class CheckTracer final : public JS::CallbackTracer {
     if (!js::gc::detail::TenuredCellIsMarkedBlack(tenured) &&
         !js::gc::detail::NonBlackCellIsMarkedGray(tenured)) {
       unmarked++;
+      // What it is (first 8 per check): the edge's name, the thing's kind, its zone's GC state
+      // (2 MarkBlackOnly, 3 MarkBlackAndGray), and whether it is in the atoms zone.
+      if (unmarked <= 8) {
+        fprintf(stderr, "[gc-sched] gray check unmarked: edge %s kind %d zone state %u atoms %d\n",
+                name ? name : "?", int(thing.kind()),
+                uint32_t(JS::shadow::Zone::from(zone)->gcState()),
+                int(JS::shadow::Zone::from(zone)->isAtomsZone()));
+      }
     }
     return true;
   }
