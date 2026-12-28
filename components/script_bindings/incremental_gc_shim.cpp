@@ -32,9 +32,57 @@ class BarrierTracer final : public JS::CallbackTracer {
   }
 };
 
+// Measurement only (PARTII_GC_GRAY_CHECK=1): traces what the gray-roots remark would trace, marks
+// nothing, and counts the children in a zone that is still marking whose cell is not marked yet:
+// the edges only the gray remark would have found. Zero in every GC means the black remark before
+// the slice had already covered them.
+class CheckTracer final : public JS::CallbackTracer {
+ public:
+  explicit CheckTracer(JSRuntime* rt)
+      : JS::CallbackTracer(rt, JS::TracerKind::Callback,
+                           JS::TraceOptions(JS::WeakMapTraceAction::Skip,
+                                            JS::WeakEdgeTraceAction::Skip)) {}
+
+  size_t edges = 0;
+  size_t unmarked = 0;
+
+  bool onChild(JS::GCCellPtr thing, const char* name) override {
+    edges++;
+    js::gc::Cell* cell = thing.asCell();
+    if (js::gc::IsInsideNursery(cell)) {
+      // The nursery is evicted before a major GC marks; a nursery child here would be news.
+      unmarked++;
+      return true;
+    }
+    auto* tenured = reinterpret_cast<const js::gc::TenuredCell*>(cell);
+    JS::Zone* zone = js::gc::detail::GetTenuredGCThingZone(tenured);
+    if (!JS::shadow::Zone::from(zone)->isGCMarking()) {
+      return true;
+    }
+    if (!js::gc::detail::TenuredCellIsMarkedBlack(tenured) &&
+        !js::gc::detail::NonBlackCellIsMarkedGray(tenured)) {
+      unmarked++;
+    }
+    return true;
+  }
+};
+
 }  // namespace
 
 extern "C" {
+
+// The check tracer (see CheckTracer); partii_check_tracer_finish deletes it.
+JSTracer* partii_check_tracer_new(JSContext* cx) {
+  return new CheckTracer(JS_GetRuntime(cx));
+}
+
+// Deletes the check tracer; out[0] = edges traced, out[1] = children not yet marked.
+void partii_check_tracer_finish(JSTracer* trc, size_t* out) {
+  auto* tracer = static_cast<CheckTracer*>(static_cast<JS::CallbackTracer*>(trc));
+  out[0] = tracer->edges;
+  out[1] = tracer->unmarked;
+  delete tracer;
+}
 
 // A tracer for partii_barrier_tracer_finish to delete. The JSTracer* is what trace hooks take.
 JSTracer* partii_barrier_tracer_new(JSContext* cx) {

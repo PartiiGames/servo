@@ -147,6 +147,12 @@ struct Config {
     /// Nothing can have moved a Rust edge behind marking's back there, so the remark only costs
     /// (6-8 ms per GC on idb-gc-loop, gc-5 release soak 83e8353c).
     remark_unyielded: bool,
+    /// Measurement: in a slice whose black remark ran right before it (no script in between),
+    /// count what the gray-roots remark would newly find (`PARTII_GC_GRAY_CHECK=1`, logged).
+    gray_check: bool,
+    /// Skip the gray-roots remark in such a slice (`PARTII_GC_GRAY_AFTER_BLACK=skip`); off by
+    /// default until the check has shown it marks nothing new there.
+    gray_skip_after_black: bool,
     /// `Window::suspend` runs its own full GC at once (upstream), instead of asking for a scheduled
     /// one on a later turn: `PARTII_GC_SUSPEND_FULL=1`.
     suspend_full: bool,
@@ -291,6 +297,11 @@ fn config() -> &'static Config {
             std::env::var("PARTII_GC_REMARK_UNYIELDED").as_deref(),
             Ok("1")
         ),
+        gray_check: matches!(std::env::var("PARTII_GC_GRAY_CHECK").as_deref(), Ok("1")),
+        gray_skip_after_black: matches!(
+            std::env::var("PARTII_GC_GRAY_AFTER_BLACK").as_deref(),
+            Ok("skip")
+        ),
     })
 }
 
@@ -375,6 +386,11 @@ thread_local! {
     /// Set by the black remark, cleared when a slice begins: whether the slice about to begin has
     /// had its remark (from our driver or the slice-budget callback).
     static REMARKED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the slice in progress had its black remark right before it (set when it begins,
+    /// cleared when it ends): no script ran since, so nothing moved behind marking's back.
+    static BLACK_THIS_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// PARTII_GC_GRAY_CHECK: gray-remark checks this GC: (checks, edges, not yet marked).
+    static GRAY_CHECKS: Cell<(u32, usize, usize)> = const { Cell::new((0, 0, 0)) };
     /// SpiderMonkey's own slices in the current GC: count, longest, total.
     static SM_SLICES: Cell<(u32, Duration, Duration)> =
         const { Cell::new((0, Duration::ZERO, Duration::ZERO)) };
@@ -1066,6 +1082,24 @@ unsafe extern "C" fn gray_roots(
         }
         return true;
     }
+    let black = BLACK_THIS_SLICE.with(Cell::get);
+    if black && config().gray_check {
+        // Before the real remark below: what it would find that marking has not reached yet.
+        if let Some((edges, unmarked)) =
+            unsafe { incremental_gc::gray_check(RAW_CX.with(Cell::get), remark_roots) }
+        {
+            GRAY_CHECKS.with(|g| {
+                let (n, e, u) = g.get();
+                g.set((n + 1, e + edges, u + unmarked));
+            });
+        }
+    }
+    if black && config().gray_skip_after_black {
+        if config().log {
+            eprintln!("[gc-sched] remark skipped: the black remark ran before this slice");
+        }
+        return true;
+    }
     unsafe { remark_roots(trc, std::ptr::null_mut()) };
     let (registered, traced) = unsafe { incremental_gc::remark(trc) };
     if config().log {
@@ -1088,18 +1122,20 @@ unsafe extern "C" fn slice_callback(
             incremental_gc::set_sweeping(false);
             SWEEP_STARTED.with(|s| s.set(false));
             YIELDED.with(|y| y.set(false));
+            BLACK_THIS_SLICE.with(|b| b.set(false));
+            GRAY_CHECKS.with(|g| g.set((0, 0, 0)));
         },
         GCProgress::GC_SLICE_BEGIN => {
             // A slice of a GC already marking that had no remark: GC zeal's slices, for one, take
             // a work budget of their own (GCRuntime::runDebugGC), not the slice-budget callback's.
             // The heap is not busy yet here (the slice's GC session starts after this callback).
-            if !REMARKED.with(|r| r.replace(false))
-                && config().incremental
-                && config().remark_at_slice
-            {
+            let mut black = REMARKED.with(|r| r.replace(false));
+            if !black && config().incremental && config().remark_at_slice {
                 black_remark_before_slice(cx);
+                black = REMARKED.with(Cell::get);
             }
             REMARKED.with(|r| r.set(false));
+            BLACK_THIS_SLICE.with(|b| b.set(black));
             incremental_gc::set_marking(false);
             incremental_gc::set_sweeping(false);
             if !OUR_SLICE.with(Cell::get) {
@@ -1107,6 +1143,7 @@ unsafe extern "C" fn slice_callback(
             }
         },
         GCProgress::GC_SLICE_END => {
+            BLACK_THIS_SLICE.with(|b| b.set(false));
             if !incremental_gc::gc_preparing() {
                 YIELDED.with(|y| y.set(true));
             }
@@ -1127,6 +1164,14 @@ unsafe extern "C" fn slice_callback(
         },
         GCProgress::GC_CYCLE_END => {
             IN_CYCLE.with(|c| c.set(false));
+            if config().gray_check {
+                let (n, edges, unmarked) = GRAY_CHECKS.with(Cell::get);
+                if n > 0 {
+                    eprintln!(
+                        "[gc-sched] gray check: {n} remarks after a black remark in the same slice, {edges} edges, {unmarked} not yet marked"
+                    );
+                }
+            }
             incremental_gc::set_marking(false);
             incremental_gc::set_sweeping(false);
             SWEEP_STARTED.with(|s| s.set(false));

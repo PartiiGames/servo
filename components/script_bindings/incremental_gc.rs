@@ -259,7 +259,17 @@ unsafe extern "C" {
     fn partii_barrier_tracer_layout(out: *mut usize);
     fn partii_trace_stack_roots(cx: *mut js::jsapi::JSContext, trc: *mut JSTracer);
     fn partii_zone_gc_state(obj: *mut JSObject) -> u32;
+    fn partii_check_tracer_new(cx: *mut js::jsapi::JSContext) -> *mut JSTracer;
+    fn partii_check_tracer_finish(trc: *mut JSTracer, out: *mut usize);
 }
+
+#[cfg(not(partii_gc_shim))]
+unsafe fn partii_check_tracer_new(_: *mut js::jsapi::JSContext) -> *mut JSTracer {
+    std::ptr::null_mut()
+}
+
+#[cfg(not(partii_gc_shim))]
+unsafe fn partii_check_tracer_finish(_: *mut JSTracer, _: *mut usize) {}
 
 #[cfg(not(partii_gc_shim))]
 unsafe fn partii_zone_gc_state(_: *mut JSObject) -> u32 {
@@ -325,6 +335,33 @@ pub unsafe fn black_remark(
             traced,
             edges,
         }
+    }
+}
+
+/// Measurement only (`PARTII_GC_GRAY_CHECK=1`): traces what the gray-roots remark traces (`roots`,
+/// then every marked registered reflector) with a tracer that marks nothing, and returns
+/// (edges, children in a still-marking zone not marked yet). Zero unmarked children means the
+/// gray remark would have marked nothing new.
+///
+/// # Safety
+/// `cx` is this thread's context; inside a GC slice (the gray-roots callback), as `remark`.
+pub unsafe fn gray_check(
+    cx: *mut js::jsapi::JSContext,
+    roots: unsafe extern "C" fn(*mut JSTracer, *mut std::os::raw::c_void),
+) -> Option<(usize, usize)> {
+    unsafe {
+        if !black_remark_available() {
+            return None;
+        }
+        let trc = partii_check_tracer_new(cx);
+        if trc.is_null() {
+            return None;
+        }
+        roots(trc, std::ptr::null_mut());
+        remark(trc);
+        let mut out = [0usize; 2];
+        partii_check_tracer_finish(trc, out.as_mut_ptr());
+        Some((out[0], out[1]))
     }
 }
 
