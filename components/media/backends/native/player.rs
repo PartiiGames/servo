@@ -51,10 +51,21 @@ const HIGH_WATER_SECS: f64 = 1.0;
 /// size: about 0.7 MB each, 27-30 MB per game (boat pool2). 0.1 s is enough for play() to start at once: the hub
 /// decodes the rest on the command itself, before the output has read the first 0.1 s.
 const PAUSED_AHEAD_SECS: f64 = 0.1;
-/// `PARTII_AUDIO_PREROLL=full`: the old behaviour (every element keeps a second decoded), for A/B in one build.
+/// `PARTII_AUDIO_PREROLL=full`: the old behaviour (every element keeps a second decoded), for A/B in one build
+/// (kept for one release, partii-backend 12-30); `=<seconds>` (0.02-1): another paused preroll than PAUSED_AHEAD_SECS.
 fn paused_preroll_full() -> bool {
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FULL.get_or_init(|| std::env::var("PARTII_AUDIO_PREROLL").is_ok_and(|v| v == "full"))
+}
+fn paused_ahead_secs() -> f64 {
+    static SECS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SECS.get_or_init(|| {
+        std::env::var("PARTII_AUDIO_PREROLL")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| (0.02..=1.0).contains(s))
+            .unwrap_or(PAUSED_AHEAD_SECS)
+    })
 }
 /// `PARTII_AUDIO_LOG=1`: per player, the time from play() to its first sound and the output callbacks that found
 /// nothing to play before the end (an audible gap), on stderr when they change.
@@ -1163,7 +1174,7 @@ impl PlayerThread {
             return;
         }
         let rate = stream.rate.max(1) as f64;
-        let (low, high) = if active { (LOW_WATER_SECS, HIGH_WATER_SECS) } else { (PAUSED_AHEAD_SECS, PAUSED_AHEAD_SECS) };
+        let (low, high) = if active { (LOW_WATER_SECS, HIGH_WATER_SECS) } else { (paused_ahead_secs(), paused_ahead_secs()) };
         let level = self.shared.st().fifo.len();
         if (level as f64) >= low * rate {
             return;
