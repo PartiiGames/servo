@@ -99,8 +99,18 @@ impl Output {
     }
 
     pub(crate) fn render(&self, out: &mut [f32], channels: usize, rate: u32) {
-        self.period
-            .store(out.len() / channels.max(1), Ordering::Relaxed);
+        let frames = out.len() / channels.max(1);
+        let before = self.period.swap(frames, Ordering::Relaxed);
+        // Partii (audio-start, 12-30): PARTII_AUDIO_LOG=1 names the output's callback size whenever it changes, and
+        // the time between callbacks: one callback's span is how long a play() can wait for its first frames.
+        if before != frames && std::env::var("PARTII_AUDIO_LOG").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "partii-audio: output callback {frames} frames at {rate} Hz ({:.1} ms), {:?}, {} ms after start",
+                frames as f64 * 1000. / rate.max(1) as f64,
+                self.format().2,
+                clock(),
+            );
+        }
         // Sound rendered while the device was closed in the background goes first (the device just reopened).
         let queued = {
             let mut pending = self.pending.lock().unwrap();
