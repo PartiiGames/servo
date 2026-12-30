@@ -101,6 +101,8 @@ struct PlayState {
     /// The last play()'s time to the first frames (ms), and output callbacks that ran dry while playing.
     first_sound_ms: Option<f64>,
     dry: u64,
+    /// Where the first dry callback happened (seconds into the media).
+    dry_at: Option<f64>,
 }
 
 impl PlayState {
@@ -148,6 +150,9 @@ impl PlayerShared {
         }
         if st.fifo.is_empty() && !st.ended {
             st.dry += 1;
+            if st.dry_at.is_none() {
+                st.dry_at = Some(st.position());
+            }
         }
     }
 }
@@ -376,6 +381,7 @@ impl NativePlayer {
                 play_at: None,
                 first_sound_ms: None,
                 dry: 0,
+                dry_at: None,
             }),
             renderer,
             renderer_carry: Mutex::new(0.),
@@ -969,6 +975,13 @@ impl PlayerThread {
             Cmd::Open(bytes) => self.open(bytes),
             Cmd::Play => {
                 self.want_play = true;
+                // Partii (audio-preroll): every play() starts the first-sound timer, also one on an element whose
+                // sound ended (it stays "playing" after its end, so the state does not change).
+                {
+                    let mut st = self.shared.st();
+                    st.play_at = Some(Instant::now());
+                    st.first_sound_ms = None;
+                }
                 if self.is_open() {
                     self.set_playing(true);
                 }
@@ -989,10 +1002,7 @@ impl PlayerThread {
             let mut st = self.shared.st();
             let changed = st.playing != playing;
             st.playing = playing;
-            if changed && playing {
-                st.play_at = Some(Instant::now());
-                st.first_sound_ms = None;
-            }
+
             changed
         };
         if changed {
@@ -1274,17 +1284,19 @@ impl PlayerThread {
             return;
         }
         if audio_log() {
-            let now = {
+            let (now, dry_at, dur) = {
                 let st = self.shared.st();
-                (st.first_sound_ms, st.dry)
+                ((st.first_sound_ms, st.dry), st.dry_at, st.duration)
             };
             if now != self.log_last {
                 self.log_last = now;
                 eprintln!(
-                    "partii-audio: player {:x} first sound {} ms after play, {} dry callbacks before the end",
+                    "partii-audio: player {:x} first sound {} ms after play, {} dry callbacks before the end (first at {} of {} s)",
                     Arc::as_ptr(&self.shared) as usize & 0xffffff,
                     now.0.map_or("-".to_owned(), |m| format!("{m:.1}")),
                     now.1,
+                    dry_at.map_or("-".to_owned(), |t| format!("{t:.3}")),
+                    dur.map_or("-".to_owned(), |d| format!("{d:.3}")),
                 );
             }
         }
