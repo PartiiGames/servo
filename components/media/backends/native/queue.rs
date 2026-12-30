@@ -95,6 +95,11 @@ impl FrameQueue {
         self.frames.extend(std::iter::repeat_n([0.; 2], HALF + 1));
     }
 
+    /// Partii (audio-preroll): give back the memory past what is queued (a paused element keeps little).
+    pub fn shrink(&mut self) {
+        self.frames.shrink_to_fit();
+    }
+
     /// Frames queued ahead of the read position.
     pub fn len(&self) -> usize {
         self.frames.len().saturating_sub(HALF - 1)

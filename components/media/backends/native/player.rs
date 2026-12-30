@@ -46,6 +46,22 @@ use crate::queue::FrameQueue;
 /// Decode ahead of playback by this much (seconds).
 const LOW_WATER_SECS: f64 = 0.5;
 const HIGH_WATER_SECS: f64 = 1.0;
+/// Partii (audio-preroll, 12-30): what an element that isn't playing keeps decoded. A game's sound pool (hexii: 9
+/// effects x 5 elements, preload "auto") kept a second of decoded audio per element, plus a decode buffer of the same
+/// size: about 0.7 MB each, 27-30 MB per game (boat pool2). 0.1 s is enough for play() to start at once: the hub
+/// decodes the rest on the command itself, before the output has read the first 0.1 s.
+const PAUSED_AHEAD_SECS: f64 = 0.1;
+/// `PARTII_AUDIO_PREROLL=full`: the old behaviour (every element keeps a second decoded), for A/B in one build.
+fn paused_preroll_full() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var("PARTII_AUDIO_PREROLL").is_ok_and(|v| v == "full"))
+}
+/// `PARTII_AUDIO_LOG=1`: per player, the time from play() to its first sound and the output callbacks that found
+/// nothing to play before the end (an audible gap), on stderr when they change.
+fn audio_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARTII_AUDIO_LOG").is_ok_and(|v| v == "1"))
+}
 const POSITION_INTERVAL: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(15);
 /// Decoded pictures kept ahead of the clock.
@@ -67,6 +83,13 @@ struct PlayState {
     consumed: u64,
     /// The media's duration once known (the whole file is in memory, so all of it is buffered).
     duration: Option<f64>,
+    /// Partii (audio-preroll): the decoder reached the end (a dry FIFO then is the end, not a gap).
+    ended: bool,
+    /// When play() started, until the first frames are played.
+    play_at: Option<Instant>,
+    /// The last play()'s time to the first frames (ms), and output callbacks that ran dry while playing.
+    first_sound_ms: Option<f64>,
+    dry: u64,
 }
 
 impl PlayState {
@@ -105,9 +128,16 @@ impl PlayerShared {
             st.volume
         };
         let step = st.src_rate as f64 * st.playback_rate / rate as f64;
-        st.consumed += st
-            .fifo
-            .read(frames, step, |i, l, r| put(i, l * gain, r * gain));
+        let got = st.fifo.read(frames, step, |i, l, r| put(i, l * gain, r * gain));
+        st.consumed += got;
+        if got > 0 {
+            if let Some(t) = st.play_at.take() {
+                st.first_sound_ms = Some(t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        if st.fifo.is_empty() && !st.ended {
+            st.dry += 1;
+        }
     }
 }
 
@@ -331,6 +361,10 @@ impl NativePlayer {
                 base_time: 0.,
                 consumed: 0,
                 duration: None,
+                ended: false,
+                play_at: None,
+                first_sound_ms: None,
+                dry: 0,
             }),
             renderer,
             renderer_carry: Mutex::new(0.),
@@ -789,6 +823,8 @@ struct PlayerThread {
     events: GenericCallback<PlayerEvent>,
     stream: Option<Stream>,
     duration: Option<f64>,
+    /// Partii (audio-preroll): what PARTII_AUDIO_LOG last printed (first sound ms, dry callbacks).
+    log_last: (Option<f64>, u64),
     want_play: bool,
     ended_sent: bool,
     last_position: Instant,
@@ -816,6 +852,7 @@ impl PlayerThread {
             want_play: false,
             ended_sent: false,
             last_position: Instant::now(),
+            log_last: (None, 0),
             scratch: Vec::new(),
             video_renderer,
             #[cfg(feature = "video")]
@@ -941,6 +978,10 @@ impl PlayerThread {
             let mut st = self.shared.st();
             let changed = st.playing != playing;
             st.playing = playing;
+            if changed && playing {
+                st.play_at = Some(Instant::now());
+                st.first_sound_ms = None;
+            }
             changed
         };
         if changed {
@@ -1007,6 +1048,7 @@ impl PlayerThread {
             let mut st = self.shared.st();
             st.src_rate = stream.as_ref().map_or(0, |s| s.rate);
             st.fifo.clear();
+            st.ended = false;
             st.base_time = 0.;
             st.consumed = 0;
         }
@@ -1093,6 +1135,7 @@ impl PlayerThread {
         {
             let mut st = self.shared.st();
             st.fifo.clear();
+            st.ended = false;
             st.base_time = time;
             st.consumed = 0;
         }
@@ -1109,15 +1152,23 @@ impl PlayerThread {
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
+        // Partii (audio-preroll): an element that isn't playing and wasn't asked to keeps PAUSED_AHEAD_SECS
+        // decoded and its buffers' spare memory freed; play() asks for the full second.
+        let active = paused_preroll_full() || self.want_play || self.shared.st().playing;
         if stream.finished {
+            if !active {
+                self.scratch = Vec::new();
+                self.shared.st().fifo.shrink();
+            }
             return;
         }
         let rate = stream.rate.max(1) as f64;
+        let (low, high) = if active { (LOW_WATER_SECS, HIGH_WATER_SECS) } else { (PAUSED_AHEAD_SECS, PAUSED_AHEAD_SECS) };
         let level = self.shared.st().fifo.len();
-        if (level as f64) >= LOW_WATER_SECS * rate {
+        if (level as f64) >= low * rate {
             return;
         }
-        let target = (HIGH_WATER_SECS * rate) as usize;
+        let target = (high * rate) as usize;
         self.scratch.clear();
         while level + self.scratch.len() < target {
             if stream.next_frames(&mut self.scratch).is_none() {
@@ -1130,6 +1181,12 @@ impl PlayerThread {
         if stream.finished {
             // Let the resampler play out the last frames.
             st.fifo.flush();
+            st.ended = true;
+        }
+        if !active {
+            st.fifo.shrink();
+            drop(st);
+            self.scratch = Vec::new();
         }
     }
 
@@ -1204,6 +1261,21 @@ impl PlayerThread {
     fn report(&mut self) {
         if !self.is_open() {
             return;
+        }
+        if audio_log() {
+            let now = {
+                let st = self.shared.st();
+                (st.first_sound_ms, st.dry)
+            };
+            if now != self.log_last {
+                self.log_last = now;
+                eprintln!(
+                    "partii-audio: player {:x} first sound {} ms after play, {} dry callbacks before the end",
+                    Arc::as_ptr(&self.shared) as usize & 0xffffff,
+                    now.0.map_or("-".to_owned(), |m| format!("{m:.1}")),
+                    now.1,
+                );
+            }
         }
         self.tick_clock();
         self.present();
